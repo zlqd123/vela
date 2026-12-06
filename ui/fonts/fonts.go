@@ -30,6 +30,12 @@ func Apply(cfg *config.Config) {
 	}
 
 	tcfg := themeCfg(cfg.General.Theme)
+	baseTheme := gui.ThemeMaker(tcfg)
+	baseSize := baseTheme.TextStyleDef.Size
+	if baseSize <= 0 {
+		baseSize = 14
+	}
+	scaleThemeTextSizes(&tcfg, baseTheme, uiSize/baseSize)
 	if fam := configuredUIFamily(cfg.General.Font); fam != "" {
 		tcfg.TextStyleDef.Family = fam
 	}
@@ -38,6 +44,17 @@ func Apply(cfg *config.Config) {
 	// Keep the bundled Feather icon face for TextStyleIcon* roles.
 	tcfg.IconFontFamily = gui.IconFontName
 	gui.SetTheme(gui.ThemeMaker(tcfg))
+}
+
+// scaleThemeTextSizes preserves the theme's relative type scale while applying
+// the global UI font-size override to every text-role rung.
+func scaleThemeTextSizes(cfg *gui.ThemeCfg, base gui.Theme, scale float32) {
+	cfg.SizeTextTiny = base.SizeTextTiny * scale
+	cfg.SizeTextXSmall = base.SizeTextXSmall * scale
+	cfg.SizeTextSmall = base.SizeTextSmall * scale
+	cfg.SizeTextMedium = base.SizeTextMedium * scale
+	cfg.SizeTextLarge = base.SizeTextLarge * scale
+	cfg.SizeTextXLarge = base.SizeTextXLarge * scale
 }
 
 // CanonicalThemeName returns the registered go-gui theme name matching name

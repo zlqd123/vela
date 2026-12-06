@@ -14,6 +14,7 @@ import (
 	"github.com/pkg/sftp"
 	"go.uber.org/zap"
 
+	"github.com/ilaziness/vela/internal/applog"
 	"github.com/ilaziness/vela/internal/ssh"
 	"github.com/ilaziness/vela/internal/transfer"
 	"github.com/ilaziness/vela/internal/usererr"
@@ -205,6 +206,9 @@ func (sft *Manager) queueUpsertRunning(t *transfer.Tracker) {
 
 func (sft *Manager) stopTracker(t *transfer.Tracker, err error) {
 	t.Stop(err)
+	if err != nil && !t.WasCancelled() && !t.WasInterrupted() {
+		applog.L().Warn("SFTP transfer failed", zap.String("transferID", t.ID()), zap.Error(err))
+	}
 	if sft.queue == nil {
 		return
 	}
@@ -731,23 +735,23 @@ func (sft *Manager) DownloadDirectoryTo(sessionID, destDir, remotePath string) e
 	if err != nil {
 		return err
 	}
-	if err := sft.startDownloadDirectoryAsync(sessionID, destDir, remotePath, total, transfer.NewOpts{}); err != nil {
+	if _, err := sft.startDownloadDirectoryAsync(sessionID, destDir, remotePath, total, transfer.NewOpts{}); err != nil {
 		return err
 	}
 	sft.notifyQueued(sessionID, 1)
 	return nil
 }
 
-func (sft *Manager) startDownloadDirectoryAsync(sessionID, localPath, remotePath string, total int64, opts transfer.NewOpts) error {
+func (sft *Manager) startDownloadDirectoryAsync(sessionID, localPath, remotePath string, total int64, opts transfer.NewOpts) (*transfer.Tracker, error) {
 	tracker, err := sft.newTracker(sessionID, transfer.TypeDownload, localPath, remotePath, total, opts)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	go func() {
 		err := sft.downloadDirectory(sessionID, localPath, remotePath, tracker)
 		sft.stopTracker(tracker, err)
 	}()
-	return nil
+	return tracker, nil
 }
 
 func (sft *Manager) downloadDirectory(sessionID string, localPath, remotePath string, tracker *transfer.Tracker) error {
@@ -819,50 +823,67 @@ type downloadJob struct {
 
 // DownloadPaths downloads remote files/dirs into localDir asynchronously.
 func (sft *Manager) DownloadPaths(sessionID, localDir string, remotePaths []string) error {
-	if sessionID == "" || localDir == "" || len(remotePaths) == 0 {
-		return usererr.Coded("sftp.invalid_download", "Invalid download parameters")
-	}
-	ftpClient, err := sft.getSftpClient(sessionID)
+	trackers, err := sft.queueDownloads(sessionID, localDir, remotePaths)
 	if err != nil {
 		return err
 	}
+	sft.notifyQueued(sessionID, len(trackers))
+	return nil
+}
+
+// StageDownloads queues the same downloads as DownloadPaths and returns their
+// trackers so callers can wait until every staged file or directory is closed.
+func (sft *Manager) StageDownloads(sessionID, localDir string, remotePaths []string) ([]*transfer.Tracker, error) {
+	return sft.queueDownloads(sessionID, localDir, remotePaths)
+}
+
+// queueDownloads starts each remote path into localDir and returns the
+// trackers for transfers that were started.
+func (sft *Manager) queueDownloads(sessionID, localDir string, remotePaths []string) ([]*transfer.Tracker, error) {
+	if sessionID == "" || localDir == "" || len(remotePaths) == 0 {
+		return nil, usererr.Coded("sftp.invalid_download", "Invalid download parameters")
+	}
+	ftpClient, err := sft.getSftpClient(sessionID)
+	if err != nil {
+		return nil, err
+	}
 	if err := os.MkdirAll(localDir, 0755); err != nil {
-		return err
+		return nil, err
 	}
 	jobs := make([]downloadJob, 0, len(remotePaths))
 	for _, rp := range remotePaths {
 		info, err := ftpClient.Stat(rp)
 		if err != nil {
-			return usererr.Wrap(err, "sftp.remote_path", "Remote path %s: %s", rp)
+			return nil, usererr.Wrap(err, "sftp.remote_path", "Remote path %s: %s", rp)
 		}
 		job := downloadJob{remote: rp, isDir: info.IsDir(), size: info.Size()}
 		if info.IsDir() {
 			total, err := sft.calcRemoteDirSize(sessionID, rp)
 			if err != nil {
-				return usererr.Wrap(err, "sftp.remote_path", "Remote path %s: %s", rp)
+				return nil, usererr.Wrap(err, "sftp.remote_path", "Remote path %s: %s", rp)
 			}
 			job.size = total
 		}
 		jobs = append(jobs, job)
 	}
-	queued := 0
+	trackers := make([]*transfer.Tracker, 0, len(jobs))
 	for _, job := range jobs {
+		var tracker *transfer.Tracker
 		var startErr error
 		if job.isDir {
 			dest := filepath.Join(localDir, path.Base(job.remote))
-			startErr = sft.startDownloadDirectoryAsync(sessionID, dest, job.remote, job.size, transfer.NewOpts{})
+			tracker, startErr = sft.startDownloadDirectoryAsync(sessionID, dest, job.remote, job.size, transfer.NewOpts{})
 		} else {
 			localFile := filepath.Join(localDir, path.Base(job.remote))
-			_, startErr = sft.startDownloadFileAsync(sessionID, localFile, job.remote, job.size, transfer.NewOpts{})
+			tracker, startErr = sft.startDownloadFileAsync(sessionID, localFile, job.remote, job.size, transfer.NewOpts{})
 		}
 		if startErr != nil {
 			sft.logger.Warn("enqueue download failed", zap.String("path", job.remote), zap.Error(startErr))
 			continue
 		}
-		queued++
+		trackers = append(trackers, tracker)
 	}
-	sft.notifyQueued(sessionID, queued)
-	return nil
+	return trackers, nil
 }
 
 func (sft *Manager) DeleteFile(sessionID string, path string) error {
@@ -1119,7 +1140,7 @@ func (sft *Manager) RetryTransfer(sessionID, transferID string) error {
 			if err != nil {
 				return err
 			}
-			startErr = sft.startDownloadDirectoryAsync(sessionID, rec.LocalFile, rec.RemoteFile, total, opts)
+			_, startErr = sft.startDownloadDirectoryAsync(sessionID, rec.LocalFile, rec.RemoteFile, total, opts)
 		} else {
 			_, startErr = sft.startDownloadFileAsync(sessionID, rec.LocalFile, rec.RemoteFile, info.Size(), opts)
 		}

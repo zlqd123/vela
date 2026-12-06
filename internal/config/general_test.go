@@ -48,24 +48,53 @@ func TestGeneralConfigNormalize(t *testing.T) {
 	}
 }
 
-func TestGeneralConfigAutoCheckUpdateDefaults(t *testing.T) {
-	if !Default().General.AutoCheckUpdate {
-		t.Fatal("default auto check update = false")
+func TestGeneralConfigUpdateCheckDefaultsAndLegacyConfig(t *testing.T) {
+	defaults := Default().General
+	if defaults.AutoCheckUpdate {
+		t.Fatal("default auto_check_update should be false")
+	}
+	if !defaults.DisableAutoCheckUpdate {
+		t.Fatal("default disable_auto_check_update should be true")
 	}
 
+	legacy := []byte("[general]\nauto_check_update = true\n")
+	t.Run("old app config", func(t *testing.T) {
+		cfg := AppConfig{General: Default().General}
+		if err := toml.Unmarshal(legacy, &cfg); err != nil {
+			t.Fatal(err)
+		}
+		if !cfg.General.AutoCheckUpdate || !cfg.General.DisableAutoCheckUpdate {
+			t.Fatalf("legacy app general = %+v; old true must not enable startup checks", cfg.General)
+		}
+	})
+	t.Run("old user config", func(t *testing.T) {
+		cfg := Default()
+		if err := toml.Unmarshal(legacy, cfg); err != nil {
+			t.Fatal(err)
+		}
+		if !cfg.General.AutoCheckUpdate || !cfg.General.DisableAutoCheckUpdate {
+			t.Fatalf("legacy user general = %+v; old true must not enable startup checks", cfg.General)
+		}
+	})
+}
+
+func TestGeneralConfigExplicitUpdateCheckPreferenceRoundTrips(t *testing.T) {
 	cfg := Default()
-	if err := toml.Unmarshal([]byte("[general]\nfont_size = 16\n"), cfg); err != nil {
+	cfg.General.DisableAutoCheckUpdate = false
+	cfg.General.AutoCheckUpdate = !cfg.General.DisableAutoCheckUpdate
+	data, err := toml.Marshal(cfg)
+	if err != nil {
 		t.Fatal(err)
-	}
-	if !cfg.General.AutoCheckUpdate {
-		t.Fatal("missing auto_check_update should default to true")
 	}
 
-	cfg = Default()
-	if err := toml.Unmarshal([]byte("[general]\nauto_check_update = false\n"), cfg); err != nil {
+	reloaded := Default()
+	if err := toml.Unmarshal(data, reloaded); err != nil {
 		t.Fatal(err)
 	}
-	if cfg.General.AutoCheckUpdate {
-		t.Fatal("explicit auto_check_update=false should stay false")
+	if reloaded.General.DisableAutoCheckUpdate {
+		t.Fatal("explicitly enabling automatic checks should persist disable=false")
+	}
+	if !reloaded.General.AutoCheckUpdate {
+		t.Fatal("compatibility field should mirror the enabled preference")
 	}
 }

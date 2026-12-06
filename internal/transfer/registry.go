@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"io"
-	"math"
 	"sync"
 	"time"
 
@@ -17,17 +16,18 @@ const (
 )
 
 type ProgressData struct {
-	ID           string  `json:"id"`
-	SessionID    string  `json:"sessionID"`
-	OwnerKey     string  `json:"ownerKey"`
-	TransferType string  `json:"transferType"`
-	LocalFile    string  `json:"localFile"`
-	RemoteFile   string  `json:"remoteFile"`
-	TotalSize    int64   `json:"totalSize"`
-	Transferred  int64   `json:"transferred"`
-	Rate         float64 `json:"rate"`
-	Done         bool    `json:"done"`
-	Error        string  `json:"error"`
+	ID           string `json:"id"`
+	SessionID    string `json:"sessionID"`
+	OwnerKey     string `json:"ownerKey"`
+	TransferType string `json:"transferType"`
+	LocalFile    string `json:"localFile"`
+	RemoteFile   string `json:"remoteFile"`
+	TotalSize    int64  `json:"totalSize"`
+	Transferred  int64  `json:"transferred"`
+	// Rate is the current throughput in bytes per second.
+	Rate  float64 `json:"rate"`
+	Done  bool    `json:"done"`
+	Error string  `json:"error"`
 }
 
 // NewOpts configures optional tracker fields.
@@ -167,6 +167,9 @@ type Tracker struct {
 	total        int64
 	transferred  int64
 	mutex        sync.Mutex
+	rate         float64   // smoothed bytes per second (guard: mutex)
+	sampledAt    time.Time // last rate sample (guard: mutex)
+	sampledBytes int64     // transferred at the last rate sample (guard: mutex)
 	ticker       *time.Ticker
 	done         chan struct{}
 	stopOnce     sync.Once
@@ -231,17 +234,24 @@ func (t *Tracker) update(n int64) {
 	t.mutex.Unlock()
 }
 
-func (t *Tracker) getRate() float64 {
+// sampleRate returns the smoothed throughput in bytes per second for the
+// progress tick. The first call only records the starting point.
+func (t *Tracker) sampleRate() float64 {
 	t.mutex.Lock()
 	defer t.mutex.Unlock()
-	if t.total == 0 {
-		return 100.0
+	now := time.Now()
+	if !t.sampledAt.IsZero() {
+		if dt := now.Sub(t.sampledAt).Seconds(); dt > 0 {
+			inst := float64(t.transferred-t.sampledBytes) / dt
+			if t.rate > 0 {
+				t.rate = 0.6*t.rate + 0.4*inst
+			} else {
+				t.rate = inst
+			}
+		}
 	}
-	rate := float64(t.transferred) * 100.0 / float64(t.total)
-	if rate > 100.0 {
-		rate = 100.0
-	}
-	return math.Round(rate*100) / 100
+	t.sampledAt, t.sampledBytes = now, t.transferred
+	return t.rate
 }
 
 func (t *Tracker) data(rate float64, done bool, err error) ProgressData {
@@ -267,14 +277,14 @@ func (t *Tracker) data(rate float64, done bool, err error) ProgressData {
 }
 
 func (t *Tracker) startProgress() {
-	t.reg.emit(t.data(t.getRate(), false, nil))
+	t.reg.emit(t.data(t.sampleRate(), false, nil))
 	t.ticker = time.NewTicker(500 * time.Millisecond)
 	go func() {
 		defer t.ticker.Stop()
 		for {
 			select {
 			case <-t.ticker.C:
-				t.reg.emit(t.data(t.getRate(), false, nil))
+				t.reg.emit(t.data(t.sampleRate(), false, nil))
 			case <-t.done:
 				return
 			}
@@ -291,7 +301,7 @@ func (t *Tracker) Stop(err error) {
 			t.ticker.Stop()
 		}
 		close(t.done)
-		t.reg.emit(t.data(t.getRate(), true, err))
+		t.reg.emit(t.data(0, true, err))
 		t.reg.remove(t.id)
 	})
 }

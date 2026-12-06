@@ -15,6 +15,12 @@ const (
 	toolBtn        float32 = 24
 )
 
+// sftpSize keeps upstream dimensions at the default font size and grows
+// fixed controls with larger UI fonts so their contents remain visible.
+func sftpSize(base float32, th gui.Theme) float32 {
+	return base * max(1, th.TextStyleDef.Size/14)
+}
+
 // paneView builds one file pane (local or remote).
 func paneView(w *gui.Window, ctrl *app.Controller, tab *app.Tab, s *app.SFTPState, remote bool) gui.View {
 	th := gui.CurrentTheme()
@@ -23,14 +29,13 @@ func paneView(w *gui.Window, ctrl *app.Controller, tab *app.Tab, s *app.SFTPStat
 	var list gui.View
 	var head gui.View
 	var nav gui.View
-	var onDrop func(gui.EventCtx)
-	if remote {
-		onDrop = func(ctx gui.EventCtx) {
-			ctx.Consume()
-			if p := ctx.Event.FilePath; p != "" {
-				ctrl.SFTPUploadLocalPaths(ctx.Window, sessID, []string{p})
-			}
+	onDrop := func(ctx gui.EventCtx) {
+		ctx.Consume()
+		if ctx.Event != nil && ctx.Event.FilePath != "" {
+			ctrl.SFTPDropPaths(ctx.Window, sessID, remote, []string{ctx.Event.FilePath})
 		}
+	}
+	if remote {
 		nav = remoteNavBar(ctrl, sessID, s)
 		head = fileHeader(true)
 		list = remoteFileList(w, ctrl, tab, s)
@@ -40,10 +45,15 @@ func paneView(w *gui.Window, ctrl *app.Controller, tab *app.Tab, s *app.SFTPStat
 		list = localFileList(w, ctrl, tab, s)
 	}
 
+	// The pane a drag hovers over shows where the rows would land.
+	color := th.ColorPanel
+	if s.DragOverTarget && s.DragTargetPane == paneID(remote) {
+		color = th.ColorAccent.WithOpacity(0.25).Over(th.ColorPanel)
+	}
 	return gui.Column(layout.Flush(gui.ContainerCfg{
 		ID:         paneID(remote),
 		Sizing:     gui.FillFill,
-		Color:      th.ColorPanel,
+		Color:      color,
 		Spacing:    gui.NoSpacing,
 		OnFileDrop: onDrop,
 		Content:    []gui.View{nav, head, list, widthFloor(w)},
@@ -80,7 +90,7 @@ func remoteNavBar(ctrl *app.Controller, sessID string, s *app.SFTPState) gui.Vie
 	atRoot := s.RemoteDir == "/" || s.RemoteDir == ""
 	return gui.Row(layout.Flush(gui.ContainerCfg{
 		Sizing:  gui.FillFixed,
-		Height:  navBarHeight,
+		Height:  sftpSize(navBarHeight, th),
 		VAlign:  gui.VAlignMiddle,
 		Spacing: gui.SpacingTight,
 		Padding: gui.NewPadding(0, 4, 0, 4),
@@ -127,7 +137,7 @@ func localNavBar(ctrl *app.Controller, sessID string, s *app.SFTPState) gui.View
 	th := gui.CurrentTheme()
 	return gui.Row(layout.Flush(gui.ContainerCfg{
 		Sizing:  gui.FillFixed,
-		Height:  navBarHeight,
+		Height:  sftpSize(navBarHeight, th),
 		VAlign:  gui.VAlignMiddle,
 		Spacing: gui.SpacingTight,
 		Padding: gui.NewPadding(0, 4, 0, 4),
@@ -196,7 +206,7 @@ func tipBtn(id, glyph, tip string, th gui.Theme, size float32, variant gui.Butto
 		Variant:   variant,
 		Active:    active,
 		Disabled:  disabled,
-		Size:      size,
+		Size:      sftpSize(size, th),
 		Icon:      icon,
 		Padding:   gui.PaddingNone,
 		Radius:    gui.RadiusSmall,

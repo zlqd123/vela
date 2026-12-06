@@ -6,6 +6,8 @@ import (
 
 	"go.uber.org/zap"
 
+	"github.com/ilaziness/vela/internal/applog"
+	"github.com/ilaziness/vela/internal/secret"
 	"github.com/ilaziness/vela/internal/sync"
 	"github.com/ilaziness/vela/internal/usererr"
 )
@@ -56,6 +58,11 @@ func downloadSync(d *Deps, name string) error {
 		attempts = i + 1
 		err := manager.Download(d.Store.UserDataDir(), name, password, d.DB)
 		if err == nil {
+			// Restored data must not reuse the previous vault credential.
+			if clearErr := secret.ClearAutoUnlock(d.Store.UserDataDir()); clearErr != nil {
+				applog.L().Warn("clear restored automatic vault credential failed", zap.Error(clearErr))
+			}
+			d.Vault.Clear()
 			return nil
 		}
 		lastErr = err

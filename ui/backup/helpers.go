@@ -32,6 +32,7 @@ func withVault(w *gui.Window, d *Deps, reason string, fn func()) {
 	cfg := vaultprompt.UnlockCfg{
 		Vault:       d.Vault,
 		UserDataDir: d.Store.UserDataDir(),
+		AutoUnlock:  d.Store.Config.General.VaultAutoUnlock,
 		Reason:      reason,
 		OnUnlocked: func(*gui.Window) {
 			fn()

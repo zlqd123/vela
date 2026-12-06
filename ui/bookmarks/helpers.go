@@ -4,7 +4,9 @@ import (
 	"time"
 
 	"github.com/go-gui-org/go-gui/gui"
+	"go.uber.org/zap"
 
+	"github.com/ilaziness/vela/internal/applog"
 	"github.com/ilaziness/vela/internal/bookmark"
 	"github.com/ilaziness/vela/internal/i18n"
 	"github.com/ilaziness/vela/internal/vaultcheck"
@@ -132,11 +134,13 @@ func withVault(w *gui.Window, d *Deps, reason string, fn func(), onAbort func(*g
 	cfg := vaultprompt.UnlockCfg{
 		Vault:       d.Vault,
 		UserDataDir: d.Store.UserDataDir(),
+		AutoUnlock:  d.Store.Config.General.VaultAutoUnlock,
 		Reason:      reason,
 		OnUnlocked: func(*gui.Window) {
 			fn()
 		},
 		OnFail: func(win *gui.Window, err error) {
+			applog.L().Warn("bookmark vault unlock failed", zap.Error(err))
 			if onAbort != nil {
 				onAbort(win)
 			}

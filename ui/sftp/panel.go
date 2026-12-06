@@ -80,15 +80,84 @@ func swallowUnhandled(ctx gui.EventCtx) {
 	}
 }
 
-// panelKey closes the panel on Escape when no dialog is open.
+// panelKey handles Escape and file shortcuts only while the file list owns
+// focus. Inputs, menus and dialogs retain their own keyboard handling; global
+// application commands are dispatched by go-gui before this callback.
 func panelKey(ctx gui.EventCtx, ctrl *app.Controller, tab *app.Tab) {
 	e := ctx.Event
-	if e != nil && e.Type == gui.EventKeyDown && e.KeyCode == gui.KeyEscape && !ctx.Window.DialogIsVisible() {
-		ctrl.CloseSFTP(ctx.Window, tab.ID)
+	if e != nil && e.Type == gui.EventKeyDown && !ctx.Handled() && !ctx.Window.DialogIsVisible() {
+		switch {
+		case e.KeyCode == gui.KeyEscape:
+			if s := ctrl.SFTPStateFor(ctx.Window, tab.SessID); s != nil && s.DragTargetPane != "" {
+				ctx.Window.MouseCancel()
+			} else {
+				ctrl.CloseSFTP(ctx.Window, tab.ID)
+			}
+		case ctx.Window.IsFocus(ctx.EffID(app.SFTPPanelID)) &&
+			((e.KeyCode == gui.KeyDelete && e.Modifiers == 0) ||
+				(e.KeyCode != gui.KeyDelete && e.Modifiers == gui.ModCtrl)):
+			fileShortcut(ctx, ctrl, tab)
+		default:
+			swallowUnhandled(ctx)
+			return
+		}
 		ctx.Consume()
 		return
 	}
 	swallowUnhandled(ctx)
+}
+
+// fileShortcut reuses the right-click actions, including their shared clipboard,
+// overwrite confirmation, delete confirmation and transfer-before-delete behavior
+// for cross-pane cuts.
+func fileShortcut(ctx gui.EventCtx, ctrl *app.Controller, tab *app.Tab) {
+	s := ctrl.SFTPStateFor(ctx.Window, tab.SessID)
+	if s == nil || s.Status != app.SFTPReady || s.DragTargetPane != "" || ctx.Event.KeyRepeat {
+		return
+	}
+	switch ctx.Event.KeyCode {
+	case gui.KeyA:
+		if s.ActiveRemote {
+			s.SelectAllRemote()
+		} else {
+			s.SelectAllLocal()
+		}
+	case gui.KeyC:
+		if s.ActiveRemote {
+			ctrl.SFTPCopyRemote(ctx.Window, tab.SessID, s.RemotePaths())
+		} else {
+			ctrl.SFTPCopyLocal(ctx.Window, tab.SessID, s.LocalPaths())
+		}
+	case gui.KeyX:
+		if s.ActiveRemote {
+			ctrl.SFTPCutRemote(ctx.Window, tab.SessID, s.RemotePaths())
+		} else {
+			ctrl.SFTPCutLocal(ctx.Window, tab.SessID, s.LocalPaths())
+		}
+	case gui.KeyD, gui.KeyDelete:
+		if s.ActiveRemote {
+			ctrl.SFTPDeleteRemote(ctx.Window, tab.SessID, s.RemotePaths())
+		} else {
+			ctrl.SFTPDeleteLocal(ctx.Window, tab.SessID, s.LocalPaths())
+		}
+	case gui.KeyV:
+		if s.ActiveRemote {
+			ctrl.SFTPPasteRemote(ctx.Window, tab.SessID)
+		} else {
+			ctrl.SFTPPasteLocal(ctx.Window, tab.SessID)
+		}
+	}
+}
+
+// focusFilePane also works for empty directories. Do not consume the press:
+// the enclosing blank-area context menu must still receive right-clicks.
+func focusFilePane(ctx gui.EventCtx, s *app.SFTPState, remote bool) {
+	e := ctx.Event
+	if e != nil && e.Type == gui.EventMouseDown && !ctx.Handled() &&
+		(e.MouseButton == gui.MouseLeft || e.MouseButton == gui.MouseRight) {
+		s.ActiveRemote = remote
+		ctx.Window.SetFocus(ctx.EffID(app.SFTPPanelID))
+	}
 }
 
 // panesRow lays out local | transfer column | remote, with a thin

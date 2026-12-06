@@ -8,6 +8,7 @@ import (
 	"github.com/go-gui-org/go-gui/gui"
 	"go.uber.org/zap"
 
+	"github.com/ilaziness/vela/internal/bookmark"
 	"github.com/ilaziness/vela/internal/buildinfo"
 	"github.com/ilaziness/vela/internal/config"
 	"github.com/ilaziness/vela/internal/tools"
@@ -135,6 +136,36 @@ func newWindowDeps(rt *app.Runtime, guiApp *gui.App) *windowDeps {
 	}
 }
 
+func startUpdateCheck(w *gui.Window, rt *app.Runtime, d *update.Deps) {
+	if rt == nil || rt.Store == nil || rt.Store.Config == nil || d == nil || d.Manager == nil || rt.Store.Config.General.DisableAutoCheckUpdate {
+		return
+	}
+	go func() {
+		defer func() {
+			if r := recover(); r != nil {
+				rt.Logger.Error("background update check panicked", zap.Any("panic", r))
+			}
+		}()
+		time.Sleep(10 * time.Second)
+		rel, err := d.Manager.Check(context.Background())
+		if err != nil {
+			rt.Logger.Debug("background update check failed", zap.Error(err))
+			return
+		}
+		if rel == nil {
+			return
+		}
+		w.QueueCommand(func(win *gui.Window) {
+			st := gui.State[app.State](win)
+			if d.Prompted.Load() || st.UpdatePrompted {
+				return
+			}
+			st.UpdatePrompted = true
+			update.NotifyAvailable(win, d)
+		})
+	}()
+}
+
 func newMainWindow(rt *app.Runtime, d *windowDeps) *gui.Window {
 	saved := rt.Store.Window()
 	width, height := saved.EffectiveSize()
@@ -148,6 +179,10 @@ func newMainWindow(rt *app.Runtime, d *windowDeps) *gui.Window {
 		Decorations: chrome.Decoration(rt.Store.Config.General.Frameless),
 		OnInit: func(w *gui.Window) {
 			rt.BindWindow(w)
+			rt.Ctrl.InitSFTPFileClipboard()
+			rt.Ctrl.SetBookmarkSaver(func(b bookmark.Bookmark) {
+				bookmarks.OpenDraft(d.Bookmarks, b)
+			})
 			installKeybindCommands(w, rt)
 			app.InstallAgentPasteCommand(w, rt.Ctrl)
 			watchKeybindChanges(w, rt)
@@ -196,34 +231,4 @@ func newMainWindow(rt *app.Runtime, d *windowDeps) *gui.Window {
 			w.Close()
 		},
 	})
-}
-
-func startUpdateCheck(w *gui.Window, rt *app.Runtime, d *update.Deps) {
-	if d == nil || d.Manager == nil || !rt.Store.Config.General.AutoCheckUpdate {
-		return
-	}
-	go func() {
-		defer func() {
-			if r := recover(); r != nil {
-				rt.Logger.Error("background update check panicked", zap.Any("panic", r))
-			}
-		}()
-		time.Sleep(10 * time.Second)
-		rel, err := d.Manager.Check(context.Background())
-		if err != nil {
-			rt.Logger.Debug("background update check failed", zap.Error(err))
-			return
-		}
-		if rel == nil {
-			return
-		}
-		w.QueueCommand(func(win *gui.Window) {
-			st := gui.State[app.State](win)
-			if d.Prompted.Load() || st.UpdatePrompted {
-				return
-			}
-			st.UpdatePrompted = true
-			update.NotifyAvailable(win, d)
-		})
-	}()
 }

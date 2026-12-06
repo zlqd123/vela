@@ -604,6 +604,14 @@ func (s *Service) insert(b Bookmark) (string, error) {
 		groupName = DefaultGroupName
 	}
 	group, err := s.db.BookmarkRepo.GetGroupByName(groupName)
+	// A fresh database has no groups yet. Only the stable built-in group
+	// may be created implicitly; a missing user-selected group is an error.
+	if database.IsNotFound(err) && groupName == DefaultGroupName {
+		if err := s.ensureGroup(groupName); err != nil {
+			return "", err
+		}
+		group, err = s.db.BookmarkRepo.GetGroupByName(groupName)
+	}
 	if database.IsNotFound(err) {
 		return "", usererr.Coded("bookmark.group_not_found", "Group '%s' not found", groupName)
 	}

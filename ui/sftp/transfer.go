@@ -25,7 +25,7 @@ func transferColumn(ctrl *app.Controller, tab *app.Tab, s *app.SFTPState) gui.Vi
 	return gui.Column(layout.Flush(gui.ContainerCfg{
 		ID:      "sftp-transfer-col",
 		Sizing:  gui.FixedFill,
-		Width:   transferColWidth,
+		Width:   sftpSize(transferColWidth, th),
 		VAlign:  gui.VAlignMiddle,
 		HAlign:  gui.HAlignCenter,
 		Spacing: gui.SpacingTight,

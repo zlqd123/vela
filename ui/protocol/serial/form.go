@@ -5,6 +5,7 @@ import (
 
 	"github.com/go-gui-org/go-gui/gui"
 
+	"github.com/ilaziness/vela/internal/bookmark"
 	"github.com/ilaziness/vela/internal/i18n"
 	"github.com/ilaziness/vela/internal/serial"
 	"github.com/ilaziness/vela/ui/layout"
@@ -89,9 +90,8 @@ func Form(bus protocol.Bus, draft *protocol.Draft, mgr *serial.Manager) gui.View
 						Disabled: busy,
 						OnClick: func(ctx gui.EventCtx) {
 							ctx.Consume()
-							ctx.Window.Toast(gui.ToastCfg{
-								Body:     i18n.T("shell.placeholder.save_bookmark"),
-								Severity: gui.ToastInfo,
+							bus.SaveBookmark(bookmark.Bookmark{
+								Protocol: "serial", SerialDevice: p.Device, BaudRate: p.BaudRate,
 							})
 						},
 					}),

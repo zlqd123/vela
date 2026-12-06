@@ -5,9 +5,13 @@ import (
 	"strings"
 
 	"github.com/go-gui-org/go-gui/gui"
+	"go.uber.org/zap"
+
+	"github.com/ilaziness/vela/internal/applog"
 
 	"github.com/ilaziness/vela/internal/config"
 	"github.com/ilaziness/vela/internal/i18n"
+	"github.com/ilaziness/vela/internal/secret"
 	"github.com/ilaziness/vela/ui/app"
 	"github.com/ilaziness/vela/ui/fonts"
 )
@@ -28,7 +32,7 @@ func panelGeneral(d *Deps, st *State) gui.View {
 		fontSize = strconv.Itoa(st.General.FontSize)
 	}
 
-	return panelColumn(i18n.T("settings.general.title"), []gui.View{
+	return panelFormColumn(i18n.T("settings.general.title"), []gui.View{
 		gui.Select(gui.SelectCfg{
 			ID:       "settings-theme",
 			Label:    i18n.T("settings.general.theme"),
@@ -94,9 +98,10 @@ func panelGeneral(d *Deps, st *State) gui.View {
 		switchRow("settings-frameless", i18n.T("settings.general.frameless"), st.General.Frameless, func(gui.EventCtx) {
 			st.General.Frameless = !st.General.Frameless
 		}),
-		switchRow("settings-auto-check-update", i18n.T("settings.general.auto_check_update"), st.General.AutoCheckUpdate, func(gui.EventCtx) {
-			st.General.AutoCheckUpdate = !st.General.AutoCheckUpdate
+		switchRow("settings-disable-auto-check-update", i18n.T("settings.general.disable_auto_check_update"), st.General.DisableAutoCheckUpdate, func(gui.EventCtx) {
+			st.General.DisableAutoCheckUpdate = !st.General.DisableAutoCheckUpdate
 		}),
+		vaultAutoUnlockOption(st),
 		saveBtn("settings-general-save", i18n.T("common.save"), st.Busy, func(ctx gui.EventCtx) {
 			ctx.Consume()
 			saveGeneral(ctx.Window, d)
@@ -107,6 +112,7 @@ func panelGeneral(d *Deps, st *State) gui.View {
 func saveGeneral(w *gui.Window, d *Deps) {
 	st := gui.State[State](w)
 	g := st.General
+	g.AutoCheckUpdate = !g.DisableAutoCheckUpdate
 	g.Normalize()
 	if strings.TrimSpace(g.UserDataDir) == "" {
 		w.Toast(gui.ToastCfg{Body: i18n.T("settings.general.user_data_dir_required"), Severity: gui.ToastError})
@@ -117,6 +123,23 @@ func saveGeneral(w *gui.Window, d *Deps) {
 		return
 	}
 	g.Theme = fonts.CanonicalThemeName(g.Theme)
+	if g.VaultAutoUnlock {
+		if !secret.AutoUnlockSupported() {
+			toastErr(w, autoUnlockUnavailable())
+			return
+		}
+		if g.UserDataDir != d.Store.UserDataDir() {
+			toastErr(w, autoUnlockDirectoryChange())
+			return
+		}
+		if d.Vault == nil {
+			return
+		}
+		if _, err := d.Vault.Get(); err != nil {
+			withVault(w, d, i18n.T("settings.general.vault_auto_unlock_verify"), func() { saveGeneral(w, d) })
+			return
+		}
+	}
 	st.Busy = true
 	draft := g
 	wasFrameless := d.Store.Config.General.Frameless
@@ -127,6 +150,11 @@ func saveGeneral(w *gui.Window, d *Deps) {
 			s.Busy = false
 			if err != nil {
 				toastErr(win, err)
+				if draft.VaultAutoUnlock && d.Vault != nil {
+					if _, locked := d.Vault.Get(); locked != nil {
+						withVault(win, d, i18n.T("settings.general.vault_auto_unlock_verify"), func() { saveGeneral(win, d) })
+					}
+				}
 				return
 			}
 			s.General = draft
@@ -152,9 +180,22 @@ func saveGeneral(w *gui.Window, d *Deps) {
 }
 
 func persistGeneral(d *Deps, draft config.GeneralConfig) error {
+	if err := prepareVaultAutoUnlock(d, draft); err != nil {
+		return err
+	}
 	if err := d.Store.ApplyUserDataDir(draft.UserDataDir); err != nil {
 		return err
 	}
+	previous := d.Store.Config.General
 	d.Store.Config.General = draft
-	return d.Store.Save()
+	if err := d.Store.Save(); err != nil {
+		d.Store.Config.General = previous
+		if draft.VaultAutoUnlock && !previous.VaultAutoUnlock {
+			if cleanupErr := secret.ClearAutoUnlock(d.Store.UserDataDir()); cleanupErr != nil {
+				applog.L().Warn("remove automatic credential after settings save failure", zap.Error(cleanupErr))
+			}
+		}
+		return err
+	}
+	return nil
 }

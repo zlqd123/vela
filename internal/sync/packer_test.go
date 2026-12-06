@@ -5,6 +5,8 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+
+	"github.com/ilaziness/vela/internal/secret"
 )
 
 func TestPackAndUnpackStream(t *testing.T) {
@@ -70,8 +72,11 @@ func TestPackSkipsLocalState(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(srcDir, "keep.txt"), []byte("ok"), 0644); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(srcDir, "local-state.toml"), []byte("last_dialog_dir=\"x\"\n"), 0644); err != nil {
-		t.Fatal(err)
+	localOnly := []string{"local-state.toml", secret.AutoUnlockFileName, ".vault-auto-unlock-test.tmp"}
+	for _, name := range localOnly {
+		if err := os.WriteFile(filepath.Join(srcDir, name), []byte("machine-local credential"), 0600); err != nil {
+			t.Fatal(err)
+		}
 	}
 	var packed bytes.Buffer
 	if err := PackStream(srcDir, &packed, "key"); err != nil {
@@ -83,7 +88,9 @@ func TestPackSkipsLocalState(t *testing.T) {
 	if _, err := os.Stat(filepath.Join(dstDir, "keep.txt")); err != nil {
 		t.Fatalf("keep.txt missing: %v", err)
 	}
-	if _, err := os.Stat(filepath.Join(dstDir, "local-state.toml")); !os.IsNotExist(err) {
-		t.Fatalf("local-state.toml should be skipped, err=%v", err)
+	for _, name := range localOnly {
+		if _, err := os.Stat(filepath.Join(dstDir, name)); !os.IsNotExist(err) {
+			t.Fatalf("machine-local %s should be skipped, err=%v", name, err)
+		}
 	}
 }

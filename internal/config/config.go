@@ -33,13 +33,16 @@ type Config struct {
 }
 
 type GeneralConfig struct {
-	UserDataDir     string `toml:"user_data_dir"`
-	Theme           string `toml:"theme"`
-	Language        string `toml:"language"`
-	Frameless       bool   `toml:"frameless"`
-	AutoCheckUpdate bool   `toml:"auto_check_update"`
-	Font            string `toml:"font"`
-	FontSize        int    `toml:"font_size"`
+	UserDataDir string `toml:"user_data_dir"`
+	Theme       string `toml:"theme"`
+	Language    string `toml:"language"`
+	Frameless   bool   `toml:"frameless"`
+	// AutoCheckUpdate is retained as a compatibility mirror for older versions.
+	AutoCheckUpdate        bool   `toml:"auto_check_update"`
+	DisableAutoCheckUpdate bool   `toml:"disable_auto_check_update"`
+	VaultAutoUnlock        bool   `toml:"vault_auto_unlock"` // opt-in, protected by the current Windows account
+	Font                   string `toml:"font"`
+	FontSize               int    `toml:"font_size"`
 }
 
 type TerminalConfig struct {
@@ -95,10 +98,11 @@ func Default() *Config {
 	execDir := system.GetExecutableDir()
 	return &Config{
 		General: GeneralConfig{
-			UserDataDir:     filepath.Join(execDir, "data"),
-			Theme:           defaultGeneralTheme,
-			AutoCheckUpdate: true,
-			FontSize:        14,
+			UserDataDir:            filepath.Join(execDir, "data"),
+			Theme:                  defaultGeneralTheme,
+			AutoCheckUpdate:        false,
+			DisableAutoCheckUpdate: true,
+			FontSize:               14,
 		},
 		Terminal: TerminalConfig{
 			Theme:       defaultTerminalTheme,

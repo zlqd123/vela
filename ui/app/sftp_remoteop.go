@@ -20,38 +20,32 @@ import (
 
 // SFTPCopyRemote puts remote paths on the clipboard (copy).
 func (c *Controller) SFTPCopyRemote(w *gui.Window, sessID string, remotePaths []string) {
-	st := gui.State[State](w)
-	s := st.SFTP[sessID]
-	if s == nil || len(remotePaths) == 0 {
-		return
-	}
-	s.ClipOp = clipCopy
-	s.ClipPaths = append([]string(nil), remotePaths...)
-	c.toast(gui.ToastSuccess, "", i18n.T("common.copied"))
+	c.setSFTPClipboard(w, sessID, remotePaths, true, clipCopy)
 }
 
 // SFTPCutRemote puts remote paths on the clipboard (move).
 func (c *Controller) SFTPCutRemote(w *gui.Window, sessID string, remotePaths []string) {
-	st := gui.State[State](w)
-	s := st.SFTP[sessID]
-	if s == nil || len(remotePaths) == 0 {
-		return
-	}
-	s.ClipOp = clipCut
-	s.ClipPaths = append([]string(nil), remotePaths...)
-	c.toast(gui.ToastSuccess, "", i18n.T("sftp.cut_done"))
+	c.setSFTPClipboard(w, sessID, remotePaths, true, clipCut)
 }
 
 // SFTPPasteRemote pastes the clipboard into the remote pane's current
 // directory, prompting on name conflicts.
 func (c *Controller) SFTPPasteRemote(w *gui.Window, sessID string) {
+	if !c.loadSFTPFileClipboard(w, sessID) {
+		return
+	}
 	mgr := c.SFTPManager()
 	st := gui.State[State](w)
 	s := st.SFTP[sessID]
 	if mgr == nil || s == nil || !s.HasClipboard() {
 		return
 	}
-	op := s.ClipOp
+	if !s.ClipRemote {
+		c.pasteSFTPClipboard(w, sessID, true)
+		return
+	}
+	op, seq := s.ClipOp, s.ClipSeq
+	completeCut := c.sftpClipboardCutCompletion(sessID, s)
 	paths := append([]string(nil), s.ClipPaths...)
 	destDir := s.RemoteDir
 	if destDir == "" {
@@ -82,9 +76,11 @@ func (c *Controller) SFTPPasteRemote(w *gui.Window, sessID string) {
 					if op != clipCut {
 						return
 					}
-					if cs := gui.State[State](ww).SFTP[sessID]; cs != nil {
+					completeCut()
+					if cs := gui.State[State](ww).SFTP[sessID]; cs != nil && cs.ClipSeq == seq {
 						cs.ClipOp = clipNone
 						cs.ClipPaths = nil
+						cs.ClipSeq++
 					}
 				})
 			}

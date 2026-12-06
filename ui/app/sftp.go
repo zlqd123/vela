@@ -225,6 +225,15 @@ func (c *Controller) lastDialogDir() string {
 	return store.LastDialogDir()
 }
 
+// nativeDialogStartDir prefers the last valid native-dialog location and
+// falls back to the current SFTP pane when no directory has been remembered.
+func (c *Controller) nativeDialogStartDir(fallback string) string {
+	if dir := c.lastDialogDir(); dir != "" {
+		return dir
+	}
+	return fallback
+}
+
 // rememberDialogPath persists the directory of a picked dialog path.
 func (c *Controller) rememberDialogPath(selected string) {
 	c.mu.Lock()
@@ -622,10 +631,7 @@ func (c *Controller) SFTPDownloadRemotePathsDialog(w *gui.Window, sessID string,
 	if s == nil || len(remotePaths) == 0 {
 		return
 	}
-	startDir := s.LocalDir
-	if startDir == "" {
-		startDir = c.lastDialogDir()
-	}
+	startDir := c.nativeDialogStartDir(s.LocalDir)
 	paths := append([]string(nil), remotePaths...)
 	w.NativeFolderDialog(gui.NativeFolderDialogCfg{
 		Title:    i18n.T("sftp.choose_save_dir"),
@@ -708,9 +714,7 @@ func (c *Controller) SFTPUploadFileDialog(w *gui.Window, sessID string) {
 	if s != nil {
 		startDir = s.LocalDir
 	}
-	if startDir == "" {
-		startDir = c.lastDialogDir()
-	}
+	startDir = c.nativeDialogStartDir(startDir)
 	w.NativeOpenDialog(gui.NativeOpenDialogCfg{
 		Title:         i18n.T("sftp.upload_file"),
 		StartDir:      startDir,
@@ -733,9 +737,7 @@ func (c *Controller) SFTPUploadFolderDialog(w *gui.Window, sessID string) {
 	if s != nil {
 		startDir = s.LocalDir
 	}
-	if startDir == "" {
-		startDir = c.lastDialogDir()
-	}
+	startDir = c.nativeDialogStartDir(startDir)
 	w.NativeFolderDialog(gui.NativeFolderDialogCfg{
 		Title:    i18n.T("sftp.upload_folder"),
 		StartDir: startDir,

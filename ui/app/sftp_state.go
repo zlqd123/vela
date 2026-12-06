@@ -7,6 +7,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/ilaziness/vela/internal/filedrag"
 	"github.com/ilaziness/vela/internal/i18n"
 	"github.com/ilaziness/vela/internal/localfs"
 	"github.com/ilaziness/vela/internal/sftp"
@@ -74,12 +75,32 @@ type SFTPState struct {
 	LastRemoteClick   string
 	LastRemoteClickAt time.Time
 
+	// Range-selection anchors (a local path / a remote name) and the
+	// pane that took the last row click, which Ctrl+A acts on.
+	LocalAnchor  string
+	RemoteAnchor string
+	ActiveRemote bool
+
+	// A row press owns the pointer until release or cancellation.
+	DragTargetPane string
+	DragOverTarget bool
+	// Drag is the in-flight drag-out of remote rows to another app:
+	// its files are downloaded to Dir first, then handed to the system.
+	Drag *SFTPDrag
+
 	// dlg is the open modal form/confirm, if any.
 	dlg sftpDialog
 
-	// Remote clipboard for copy/cut/paste within the remote pane.
-	ClipOp    sftpClipOp
-	ClipPaths []string
+	// File clipboard shared by both panes of this session. The OS text
+	// clipboard (Copy full path) remains independent.
+	ClipOp     sftpClipOp
+	ClipPaths  []string
+	ClipRemote bool
+	ClipSeq    uint64
+	ClipBusy   bool
+	// clipSystem snapshots imported files so a completed cut acknowledges only
+	// its original Windows clipboard, even if the user has copied newer data.
+	clipSystem *filedrag.ClipboardSnapshot
 }
 
 // sftpClipOp is the remote clipboard operation.
@@ -131,6 +152,103 @@ func (s *SFTPState) ToggleLocal(path string) {
 	s.LocalSelected = map[string]bool{path: true}
 }
 
+// ClickRemote applies a left click on name: a plain click behaves like
+// ToggleRemote, Ctrl toggles the row and Shift selects the rows from the
+// anchor to it (Ctrl+Shift adds them to the selection).
+func (s *SFTPState) ClickRemote(name string, ctrl, shift bool) {
+	s.ActiveRemote = true
+	keys := make([]string, 0, len(s.RemoteEntries))
+	for _, e := range s.RemoteEntries {
+		keys = append(keys, e.Name)
+	}
+	clickSelect(keys, &s.RemoteSelected, &s.RemoteAnchor, name, ctrl, shift)
+}
+
+// ClickLocal is ClickRemote for the local pane.
+func (s *SFTPState) ClickLocal(path string, ctrl, shift bool) {
+	s.ActiveRemote = false
+	keys := make([]string, 0, len(s.LocalEntries))
+	for _, e := range s.LocalEntries {
+		keys = append(keys, e.Path)
+	}
+	clickSelect(keys, &s.LocalSelected, &s.LocalAnchor, path, ctrl, shift)
+}
+
+// clickSelect is the Ctrl/Shift rule shared by both panes. keys lists
+// the pane's rows in display order; sel is keyed by row and anchor is
+// the row a Shift-click extends from.
+func clickSelect(keys []string, sel *map[string]bool, anchor *string, key string, ctrl, shift bool) {
+	index := func(value string) int {
+		for i, k := range keys {
+			if k == value {
+				return i
+			}
+		}
+		return -1
+	}
+	to := index(key)
+	if to < 0 {
+		return
+	}
+	if *sel == nil {
+		*sel = make(map[string]bool)
+	}
+	if shift {
+		from := index(*anchor)
+		if from < 0 {
+			from = to
+			for i, k := range keys {
+				if (*sel)[k] {
+					from = i
+					break
+				}
+			}
+			*anchor = keys[from]
+		}
+		if !ctrl {
+			*sel = make(map[string]bool)
+		}
+		if from > to {
+			from, to = to, from
+		}
+		for _, k := range keys[from : to+1] {
+			(*sel)[k] = true
+		}
+		return
+	}
+	*anchor = key
+	switch {
+	case ctrl:
+		if (*sel)[key] {
+			delete(*sel, key)
+		} else {
+			(*sel)[key] = true
+		}
+	case len(*sel) == 1 && (*sel)[key]:
+		*sel = make(map[string]bool)
+	default:
+		*sel = map[string]bool{key: true}
+	}
+}
+
+// SelectAllRemote selects every remote row.
+func (s *SFTPState) SelectAllRemote() {
+	m := make(map[string]bool, len(s.RemoteEntries))
+	for _, e := range s.RemoteEntries {
+		m[e.Name] = true
+	}
+	s.RemoteSelected = m
+}
+
+// SelectAllLocal selects every local row.
+func (s *SFTPState) SelectAllLocal() {
+	m := make(map[string]bool, len(s.LocalEntries))
+	for _, e := range s.LocalEntries {
+		m[e.Path] = true
+	}
+	s.LocalSelected = m
+}
+
 // remotePaths returns full remote paths for selected entries.
 func (s *SFTPState) RemotePaths() []string {
 	out := make([]string, 0, len(s.RemoteSelected))
@@ -164,6 +282,9 @@ func (s *SFTPState) PruneRemoteSelection() {
 			delete(s.RemoteSelected, name)
 		}
 	}
+	if !keep[s.RemoteAnchor] {
+		s.RemoteAnchor = ""
+	}
 }
 
 // pruneLocalSelection drops selections whose paths vanished.
@@ -177,9 +298,15 @@ func (s *SFTPState) PruneLocalSelection() {
 			delete(s.LocalSelected, p)
 		}
 	}
+	if !keep[s.LocalAnchor] {
+		s.LocalAnchor = ""
+	}
 }
 
 func (s *SFTPState) ClearRemoteSelection() { s.RemoteSelected = make(map[string]bool) }
+
+// ClearLocalSelection empties the local pane's selection.
+func (s *SFTPState) ClearLocalSelection() { s.LocalSelected = make(map[string]bool) }
 
 // remoteEntryByName finds an entry by name.
 func (s *SFTPState) RemoteEntryByName(name string) (sftp.FileInfo, bool) {

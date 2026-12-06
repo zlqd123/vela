@@ -216,14 +216,28 @@ func toastInfo(w *gui.Window, body string) {
 }
 
 func panelColumn(title string, body []gui.View) gui.View {
+	return panelColumnWithScroll(title, body, false)
+}
+
+// General settings grow with user-selected font size. Keep its controls and
+// save action reachable in the normal 960x720 settings window.
+func panelFormColumn(title string, body []gui.View) gui.View {
+	return panelColumnWithScroll(title, body, true)
+}
+
+func panelColumnWithScroll(title string, body []gui.View, scrollable bool) gui.View {
 	th := gui.CurrentTheme()
 	content := []gui.View{
 		gui.Text(gui.TextCfg{Text: title, TextStyle: th.TextStyleTitle}),
 	}
 	content = append(content, body...)
-	// Extra bottom pad so a FillFill table stops short of the window
-	// edge; overflow then scrolls inside the table, not the page.
+	// Tables retain their own viewport; only the general form scrolls as a page.
+	id := ""
+	if scrollable {
+		id = "settings-general-scroll"
+	}
 	return gui.Column(layout.Flush(gui.ContainerCfg{
+		ID: id, Scrollable: scrollable, ScrollMode: gui.ScrollVerticalOnly, Clip: scrollable,
 		Sizing:  gui.FillFill,
 		Spacing: gui.SpacingMedium,
 		Padding: gui.NewPadding(gui.PadMedium, gui.PadMedium, gui.PadLarge, gui.PadMedium),
@@ -239,6 +253,7 @@ func withVault(w *gui.Window, d *Deps, reason string, fn func()) {
 	cfg := vaultprompt.UnlockCfg{
 		Vault:       d.Vault,
 		UserDataDir: d.Store.UserDataDir(),
+		AutoUnlock:  d.Store.Config.General.VaultAutoUnlock,
 		Reason:      reason,
 		OnUnlocked: func(*gui.Window) {
 			fn()

@@ -19,7 +19,7 @@ func fileHeader(remote bool) gui.View {
 	return gui.Row(layout.Flush(gui.ContainerCfg{
 		ID:      headerID(remote),
 		Sizing:  gui.FillFixed,
-		Height:  paneHeadHeight,
+		Height:  sftpSize(paneHeadHeight, th),
 		VAlign:  gui.VAlignMiddle,
 		Spacing: gui.SpacingTight,
 		Padding: gui.NewPadding(0, 6, 0, 6),
@@ -69,9 +69,10 @@ func remoteFileList(w *gui.Window, ctrl *app.Controller, tab *app.Tab, s *app.SF
 	}
 	rows = append(rows, listBlankSpacer("sftp-remote-list-blank"))
 	list := gui.Column(layout.Flush(gui.ContainerCfg{
-		ID:         "sftp-remote-list",
-		Sizing:     gui.FillFill,
-		Scrollable: true,
+		ID:          "sftp-remote-list",
+		Sizing:      gui.FillFill,
+		Scrollable:  true,
+		OnMouseDown: func(ctx gui.EventCtx) { focusFilePane(ctx, s, true) },
 		// No ClipContents: its stencil masks the overlaid scrollbar too,
 		// so the list scrolled with no bar. Clip still scissors the rows.
 		Clip: true,
@@ -99,9 +100,10 @@ func localFileList(w *gui.Window, ctrl *app.Controller, tab *app.Tab, s *app.SFT
 	}
 	rows = append(rows, listBlankSpacer("sftp-local-list-blank"))
 	list := gui.Column(layout.Flush(gui.ContainerCfg{
-		ID:         "sftp-local-list",
-		Sizing:     gui.FillFill,
-		Scrollable: true,
+		ID:          "sftp-local-list",
+		Sizing:      gui.FillFill,
+		Scrollable:  true,
+		OnMouseDown: func(ctx gui.EventCtx) { focusFilePane(ctx, s, false) },
 		// No ClipContents: its stencil masks the overlaid scrollbar too,
 		// so the list scrolled with no bar. Clip still scissors the rows.
 		Clip: true,
@@ -110,7 +112,7 @@ func localFileList(w *gui.Window, ctrl *app.Controller, tab *app.Tab, s *app.SFT
 		Spacing: gui.NoSpacing,
 		Content: rows,
 	}))
-	cfg := localBlankMenu(ctrl, tab)
+	cfg := localBlankMenu(ctrl, tab, s)
 	cfg.Content = []gui.View{list}
 	return gui.ContextMenu(w, cfg)
 }
@@ -125,14 +127,7 @@ func emptyRow(th gui.Theme) gui.View {
 
 // remoteRow is one remote file row wrapped in its context menu.
 func remoteRow(w *gui.Window, ctrl *app.Controller, tab *app.Tab, s *app.SFTPState, e sftp.FileInfo, idx int) gui.View {
-	var onActivate func(gui.EventCtx)
-	if e.IsDir {
-		onActivate = func(ctx gui.EventCtx) {
-			onRowActivate(&s.LastRemoteClick, &s.LastRemoteClickAt, e.Name, func() {
-				ctrl.SFTPOpenRemoteDir(ctx.Window, tab.SessID, e.Name)
-			})
-		}
-	}
+	sessID := tab.SessID
 	row := fileRow(
 		w,
 		fmt.Sprintf("sftp-r-%d", idx),
@@ -142,11 +137,25 @@ func remoteRow(w *gui.Window, ctrl *app.Controller, tab *app.Tab, s *app.SFTPSta
 		e.Mode,
 		formatSize(e.Size),
 		formatModTime(e.ModTime),
-		func(ctx gui.EventCtx) {
-			ctx.Consume()
-			s.ToggleRemote(e.Name)
-		},
-		onActivate,
+		filePress(s, sessID, e.Name, true,
+			dragOut{start: func(w *gui.Window, paths []string) bool {
+				return ctrl.SFTPDragOut(w, sessID, true, paths)
+			}, abort: func() { ctrl.SFTPDragOutAbort() }},
+			ctrl.SFTPDownloadRemotePaths,
+			func(ctx gui.EventCtx) {
+				m := ctx.Event.Modifiers
+				s.ClickRemote(e.Name, m&gui.ModCtrl != 0, m&gui.ModShift != 0)
+				if m&(gui.ModCtrl|gui.ModShift) != 0 {
+					s.LastRemoteClick = ""
+					return
+				}
+				if e.IsDir {
+					onRowActivate(&s.LastRemoteClick, &s.LastRemoteClickAt, e.Name, func() {
+						ctrl.SFTPOpenRemoteDir(ctx.Window, sessID, e.Name)
+					})
+				}
+			},
+		),
 	)
 	cfg := remoteItemMenu(ctrl, tab, s, e)
 	// Menu open-state is keyed by ID: every row needs its own or one
@@ -167,19 +176,27 @@ func localRow(w *gui.Window, ctrl *app.Controller, tab *app.Tab, s *app.SFTPStat
 		"",
 		formatSize(e.Size),
 		formatModTime(e.ModTime),
-		func(ctx gui.EventCtx) {
-			ctx.Consume()
-			s.ToggleLocal(e.Path)
-		},
-		func(ctx gui.EventCtx) {
-			onRowActivate(&s.LastLocalClick, &s.LastLocalClickAt, e.Path, func() {
-				if e.IsDir {
-					ctrl.SFTPOpenLocalDir(ctx.Window, tab.SessID, e.Path)
-				} else {
-					ctrl.SFTPOpenLocal(e.Path)
+		filePress(s, tab.SessID, e.Path, false,
+			dragOut{start: func(w *gui.Window, paths []string) bool {
+				return ctrl.SFTPDragOut(w, tab.SessID, false, paths)
+			}, abort: func() {}},
+			ctrl.SFTPUploadLocalPaths,
+			func(ctx gui.EventCtx) {
+				m := ctx.Event.Modifiers
+				s.ClickLocal(e.Path, m&gui.ModCtrl != 0, m&gui.ModShift != 0)
+				if m&(gui.ModCtrl|gui.ModShift) != 0 {
+					s.LastLocalClick = ""
+					return
 				}
-			})
-		},
+				onRowActivate(&s.LastLocalClick, &s.LastLocalClickAt, e.Path, func() {
+					if e.IsDir {
+						ctrl.SFTPOpenLocalDir(ctx.Window, tab.SessID, e.Path)
+					} else {
+						ctrl.SFTPOpenLocal(e.Path)
+					}
+				})
+			},
+		),
 	)
 	cfg := localItemMenu(ctrl, tab, s, e)
 	// Menu open-state is keyed by ID: every row needs its own or one
@@ -194,8 +211,9 @@ func localRow(w *gui.Window, ctrl *app.Controller, tab *app.Tab, s *app.SFTPStat
 // row chrome. Ellipsis is cosmetic; the cell's Clip is the hard bound.
 func nameBudget(w *gui.Window) float32 {
 	winW, _ := w.WindowSize()
-	paneW := float32(winW)/2 - transferColWidth - 48
-	budget := paneW - 300
+	th := gui.CurrentTheme()
+	paneW := float32(winW)/2 - sftpSize(transferColWidth, th) - 48
+	budget := paneW - sftpSize(300, th)
 	if budget < 60 {
 		budget = 60
 	}
@@ -203,9 +221,9 @@ func nameBudget(w *gui.Window) float32 {
 }
 
 // fileRow builds the common row chrome: icon+name, size, modified.
-// onToggle handles row clicks (selection); onActivate fires on
-// double-click.
-func fileRow(w *gui.Window, id string, selected, isDir bool, name, mode, size, mod string, onToggle, onActivate func(gui.EventCtx)) gui.View {
+// onPress owns a left press: filePress turns it into a click on release,
+// a drag to the opposite pane or a drag out of the window.
+func fileRow(w *gui.Window, id string, selected, isDir bool, name, mode, size, mod string, onPress func(gui.EventCtx)) gui.View {
 	th := gui.CurrentTheme()
 	icon, iconColor := fileIcon(th, name, isDir)
 	nameStyle := th.TextStyleBody
@@ -225,30 +243,14 @@ func fileRow(w *gui.Window, id string, selected, isDir bool, name, mode, size, m
 	return gui.Row(layout.Flush(gui.ContainerCfg{
 		ID:      id,
 		Sizing:  gui.FillFixed,
-		Height:  rowHeight,
+		Height:  sftpSize(rowHeight, th),
 		VAlign:  gui.VAlignMiddle,
 		Spacing: gui.SpacingTight,
 		Padding: gui.NewPadding(0, 6, 0, 6),
 		Color:   rowBg(th, selected),
-		// Only the left button toggles selection; right-click is the
-		// context menu's job (it picks the row to act on).
-		OnAnyClick: func(ctx gui.EventCtx) {
-			if e := ctx.Event; e != nil && e.MouseButton != gui.MouseLeft {
-				return
-			}
-			onToggle(ctx)
-		},
-		// Right-press is the context menu's job; counting it as an
-		// activation made two quick right-clicks open a directory.
-		OnMouseDown: func(ctx gui.EventCtx) {
-			if onActivate == nil {
-				return
-			}
-			if e := ctx.Event; e != nil && e.MouseButton != gui.MouseLeft {
-				return
-			}
-			onActivate(ctx)
-		},
+		// filePress keeps the left button for itself and leaves the
+		// right one to the context menu, which picks the row to act on.
+		OnMouseDown:  onPress,
 		Clip:         true,
 		ClipContents: true,
 		Content: []gui.View{
@@ -300,7 +302,7 @@ func fixedCell(text string, width float32, th gui.Theme) gui.View {
 	style.Align = gui.TextAlignRight
 	return gui.Row(layout.Flush(gui.ContainerCfg{
 		Sizing:       gui.FixedFixed,
-		Width:        width,
+		Width:        sftpSize(width, th),
 		VAlign:       gui.VAlignMiddle,
 		Clip:         true,
 		ClipContents: true,

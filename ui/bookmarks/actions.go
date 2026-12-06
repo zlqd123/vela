@@ -6,7 +6,9 @@ import (
 	"strings"
 
 	"github.com/go-gui-org/go-gui/gui"
+	"go.uber.org/zap"
 
+	"github.com/ilaziness/vela/internal/applog"
 	"github.com/ilaziness/vela/internal/bookmark"
 	"github.com/ilaziness/vela/internal/i18n"
 	"github.com/ilaziness/vela/internal/usererr"
@@ -147,12 +149,16 @@ func doSave(w *gui.Window, d *Deps) {
 		st := gui.State[State](w)
 		b, err := prepareDraftForSave(st)
 		if err != nil {
+			applog.L().Warn("bookmark save validation failed", zap.Error(err))
 			st.Busy = false
 			toastErr(w, err)
 			return
 		}
 		go func() {
 			id, err := d.Bookmarks.Save(b)
+			if err != nil {
+				applog.L().Error("bookmark save failed", zap.Error(err))
+			}
 			w.QueueCommand(func(win *gui.Window) {
 				s := gui.State[State](win)
 				s.Busy = false
@@ -805,9 +811,13 @@ func showWarnings(w *gui.Window, warnings []string) {
 func groupSelectOptions(st *State, includeImported bool) []gui.SelectOption {
 	opts := make([]gui.SelectOption, 0, len(st.Groups)+1)
 	seenImported := false
+	seenDefault := false
 	for _, g := range st.Groups {
 		if g == nil {
 			continue
+		}
+		if g.Name == bookmark.DefaultGroupName {
+			seenDefault = true
 		}
 		if g.Name == bookmark.ImportedGroupName {
 			seenImported = true
@@ -816,6 +826,12 @@ func groupSelectOptions(st *State, includeImported bool) []gui.SelectOption {
 			Label: displayGroupName(g.Name),
 			Value: g.Name,
 		})
+	}
+	if !seenDefault {
+		opts = append([]gui.SelectOption{{
+			Label: displayGroupName(bookmark.DefaultGroupName),
+			Value: bookmark.DefaultGroupName,
+		}}, opts...)
 	}
 	if includeImported && !seenImported {
 		opts = append([]gui.SelectOption{{

@@ -16,6 +16,7 @@ import (
 	"github.com/ilaziness/vela/internal/command"
 	"github.com/ilaziness/vela/internal/config"
 	"github.com/ilaziness/vela/internal/database"
+	"github.com/ilaziness/vela/internal/filedrag"
 	"github.com/ilaziness/vela/internal/i18n"
 	"github.com/ilaziness/vela/internal/keybind"
 	"github.com/ilaziness/vela/internal/secret"
@@ -66,15 +67,16 @@ type Controller struct {
 	shutdownOnce sync.Once
 
 	// Bookmark dial / quick-connect.
-	bookmarks   *bookmark.Service
-	sshMgr      *ssh.Manager
-	serialMgr   *serial.Manager
-	globalProxy func() ssh.GlobalProxy
-	vault       *secret.Vault
-	store       *config.Store
-	db          *database.Database
-	agent       *agent.Service
-	commands    *command.Service
+	onSaveBookmark func(bookmark.Bookmark)
+	bookmarks      *bookmark.Service
+	sshMgr         *ssh.Manager
+	serialMgr      *serial.Manager
+	globalProxy    func() ssh.GlobalProxy
+	vault          *secret.Vault
+	store          *config.Store
+	db             *database.Database
+	agent          *agent.Service
+	commands       *command.Service
 	// cmdLib caches command.Service.All for the session side panel so
 	// the view does not hit SQLite every frame.
 	cmdLib map[string][]command.Info
@@ -90,6 +92,15 @@ type Controller struct {
 	// Both are wired by SetSFTP during bootstrap.
 	sftpMgr *sftp.Manager
 	edits   *sftpEditBook
+
+	dragMu         sync.Mutex
+	activeSFTPDrag *SFTPDrag
+	dropMu         sync.Mutex
+	dropBatch      *nativeSFTPDropBatch
+	fileDropReady  bool
+	// The system file clipboard is initialized only for the live main window.
+	fileClipboard filedrag.FileClipboard
+	fileOffer     *sftpFileClipboardOffer
 
 	// keybindMgr is the user shortcut table; wired by SetKeybind during
 	// bootstrap before any window exists.
@@ -157,21 +168,43 @@ func NewController(hub *termio.Hub, registry *protocol.Registry, logger *zap.Log
 	}
 }
 
-// SetTermConfig snapshots the terminal settings used to build every new
-// session. It only affects terminals created afterwards — live terminals
-// keep their construction-time configuration until restart.
+// SetTermConfig updates defaults for new sessions and reapplies the saved
+// font to every open terminal. Call on the UI thread, like SetTermTheme.
 func (c *Controller) SetTermConfig(cfg config.TerminalConfig) {
 	cfg.Normalize()
 	c.mu.Lock()
-	defer c.mu.Unlock()
 	c.termCfg = cfg
+	live := make([]*term.Term, 0, len(c.terms))
+	for _, tm := range c.terms {
+		if tm != nil {
+			live = append(live, tm)
+		}
+	}
+	w := c.win
+	c.mu.Unlock()
+
+	style := fonts.TermStyle(cfg)
+	for _, tm := range live {
+		// SetTextStyle clears runtime zoom and invalidates cached cell metrics.
+		tm.SetTextStyle(style)
+	}
+	if w != nil {
+		w.QueueCommand(func(win *gui.Window) { win.InvalidateLayout() })
+	}
 }
 
 // SetWindow binds the live window (for QueueCommand / dialogs).
 func (c *Controller) SetWindow(w *gui.Window) {
 	c.mu.Lock()
 	c.win = w
+	c.fileDropReady = false
 	c.mu.Unlock()
+	if w != nil {
+		go DrainStagedFiles(c.userDataDir())
+		// Queue the native hook after the platform window exists, then retry
+		// from HandleWindowEvent until the owning HWND is available.
+		w.QueueCommand(func(w *gui.Window) { c.ensureWindowFileDrop(w) })
+	}
 }
 
 // SetShutdown registers a process shutdown hook.
@@ -755,6 +788,9 @@ func (c *Controller) focusActiveTerm(st *State) {
 // SFTP panel covers the stage the terminal gets nothing: its PTY keeps
 // running, it just does not receive input.
 func (c *Controller) HandleWindowEvent(e *gui.Event, st *State) {
+	if w := c.Window(); w != nil {
+		c.ensureWindowFileDrop(w)
+	}
 	t := st.Active()
 	if t == nil || t.Kind != TabSession || t.SFTPOpen {
 		return
@@ -783,6 +819,8 @@ func (c *Controller) shutdown() {
 	c.paneLoc = make(map[string]paneRef)
 	c.closing = true
 	c.mu.Unlock()
+	c.cancelSFTPDragForSession("")
+	c.closeSFTPFileClipboard()
 	// Release prompts blocked on a dialog before their resources go away.
 	if c.shutdownCh != nil {
 		close(c.shutdownCh)
@@ -850,6 +888,7 @@ func (c *Controller) TransferSnapshot(sessID string) []transfer.ProgressData {
 
 // DropTransfers discards a session's transfer state (tab closed, session dropped).
 func (c *Controller) DropTransfers(sessID string) {
+	c.cancelSFTPDragForSession(sessID)
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	delete(c.transfers, sessID)

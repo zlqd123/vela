@@ -5,6 +5,7 @@ import (
 
 	"github.com/go-gui-org/go-gui/gui"
 
+	"github.com/ilaziness/vela/internal/bookmark"
 	"github.com/ilaziness/vela/internal/i18n"
 	"github.com/ilaziness/vela/ui/chrome"
 )
@@ -17,10 +18,23 @@ var (
 
 // Open shows the bookmark manager; creates one if needed (singleton).
 func Open(d *Deps) {
+	openWindow(d, nil)
+}
+
+// OpenDraft lets quick forms review a new bookmark in the existing editor.
+// The snapshot stays in memory until the editor's Save action succeeds.
+func OpenDraft(d *Deps, b bookmark.Bookmark) {
+	openWindow(d, &b)
+}
+
+func openWindow(d *Deps, draft *bookmark.Bookmark) {
 	mu.Lock()
 	if bmWin != nil {
 		w := bmWin
 		mu.Unlock()
+		if draft != nil {
+			w.QueueCommand(func(win *gui.Window) { reviewDraft(win, *draft) })
+		}
 		w.Show()
 		return
 	}
@@ -51,6 +65,9 @@ func Open(d *Deps) {
 			st.ensureLoaded()
 			st.Lang = i18n.Language()
 			reload(w, deps)
+			if draft != nil {
+				reviewDraft(w, *draft)
+			}
 
 			// Route SSH trust / keyboard dialogs to this window.
 			st.ContextKey = deps.Ctrl.RegisterWindowPrompters(w)

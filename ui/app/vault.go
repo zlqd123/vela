@@ -61,6 +61,7 @@ func (c *Controller) ensureVaultUnlockDialog(w *gui.Window, reason string) {
 	cfg := vaultprompt.UnlockCfg{
 		Vault:       vault,
 		UserDataDir: store.UserDataDir(),
+		AutoUnlock:  store.Config.General.VaultAutoUnlock,
 		Reason:      reason,
 		OnUnlocked: func(win *gui.Window) {
 			c.finishVaultUnlock(win)

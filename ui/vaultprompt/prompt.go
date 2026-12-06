@@ -11,6 +11,9 @@ import (
 	"strings"
 
 	"github.com/go-gui-org/go-gui/gui"
+	"go.uber.org/zap"
+
+	"github.com/ilaziness/vela/internal/applog"
 
 	"github.com/ilaziness/vela/internal/i18n"
 	"github.com/ilaziness/vela/internal/secret"
@@ -162,6 +165,7 @@ func submitPassword(w *gui.Window, reply *string, cfg PromptCfg) {
 type UnlockCfg struct {
 	Vault       *secret.Vault
 	UserDataDir string
+	AutoUnlock  bool // opt-in DPAPI CurrentUser credential; defaults to manual unlock
 	Reason      string
 	Title       string // empty → password.unlock_title
 	// Probe validates the password against stored ciphertexts when no
@@ -185,6 +189,19 @@ func Unlock(w *gui.Window, cfg UnlockCfg) {
 		return
 	}
 
+	if cfg.AutoUnlock {
+		ok, err := secret.TryAutoUnlock(cfg.Vault, cfg.UserDataDir, cfg.Probe)
+		if err != nil {
+			applog.L().Warn("automatic vault unlock failed; falling back to password prompt", zap.Error(err))
+		}
+		if ok {
+			if cfg.OnUnlocked != nil {
+				cfg.OnUnlocked(w)
+			}
+			return
+		}
+	}
+
 	title := strings.TrimSpace(cfg.Title)
 	if title == "" {
 		title = i18n.T("password.unlock_title")
@@ -198,7 +215,16 @@ func Unlock(w *gui.Window, cfg UnlockCfg) {
 		OnFail:      cfg.OnFail,
 		Validate:    unlockValidate(dir, cfg.Probe),
 		OnOK: func(text string, win *gui.Window) {
-			finishUnlock(cfg.Vault, dir, text, cfg.OnUnlocked, win)
+			finishUnlock(cfg.Vault, dir, text, func(unlocked *gui.Window) {
+				if cfg.AutoUnlock {
+					if err := secret.SaveAutoUnlock(dir, text); err != nil {
+						applog.L().Warn("save automatic vault credential after manual unlock", zap.Error(err))
+					}
+				}
+				if cfg.OnUnlocked != nil {
+					cfg.OnUnlocked(unlocked)
+				}
+			}, win)
 		},
 	})
 }

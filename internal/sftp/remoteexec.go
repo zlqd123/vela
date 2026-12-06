@@ -119,6 +119,9 @@ func (sft *Manager) RemotePasteConflicts(sessionID, destDir string, srcPaths []s
 	if err != nil {
 		return nil, err
 	}
+	if err := validateRemotePaste(ftpClient, srcPaths, destDir); err != nil {
+		return nil, err
+	}
 	conflicts := make([]string, 0)
 	seen := make(map[string]struct{}, len(srcPaths))
 	for _, src := range srcPaths {
@@ -227,6 +230,9 @@ func (sft *Manager) CopyRemotePaths(sessionID string, srcPaths []string, destDir
 	if err != nil {
 		return err
 	}
+	if err := validateRemotePaste(ftpClient, srcPaths, destDir); err != nil {
+		return err
+	}
 	for _, src := range srcPaths {
 		srcDir, err := srcIsDir(ftpClient, src)
 		if err != nil {
@@ -252,6 +258,9 @@ func (sft *Manager) MoveRemotePaths(sessionID string, srcPaths []string, destDir
 	}
 	ftpClient, err := sft.getSftpClient(sessionID)
 	if err != nil {
+		return err
+	}
+	if err := validateRemotePaste(ftpClient, srcPaths, destDir); err != nil {
 		return err
 	}
 	for _, src := range srcPaths {

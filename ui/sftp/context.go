@@ -8,7 +8,6 @@ import (
 	"github.com/go-gui-org/go-gui/gui"
 
 	"github.com/ilaziness/vela/internal/i18n"
-	"github.com/ilaziness/vela/internal/localfs"
 	"github.com/ilaziness/vela/internal/sftp"
 	"github.com/ilaziness/vela/ui/app"
 )
@@ -25,10 +24,16 @@ func copyPaths(ctx gui.EventCtx, paths []string) {
 
 // --- remote menu items shared by the row and blank-area menus ---
 
-// remotePasteItem is the Paste entry; callers add it only while the
-// remote clipboard holds paths.
+// fileMenuText shows a pane shortcut using the menu's public text API. The
+// toolkit only provides a separate hint column for globally registered commands;
+// these focus-scoped actions must remain local to the SFTP file list.
+func fileMenuText(key string, shortcut gui.KeyCode) string {
+	return i18n.T(key) + " (" + (gui.Shortcut{Key: shortcut, Modifiers: gui.ModCtrl}).String() + ")"
+}
+
+// remotePasteItem is the Paste entry for internal or system file clipboard data.
 func remotePasteItem(ctrl *app.Controller, sessID string) gui.MenuItemCfg {
-	return gui.MenuItemCfg{ID: "paste", Text: i18n.T("sftp.paste"), Action: func(_ *gui.MenuItemCfg, ctx gui.EventCtx) {
+	return gui.MenuItemCfg{ID: "paste", Text: fileMenuText("sftp.paste", gui.KeyV), Action: func(_ *gui.MenuItemCfg, ctx gui.EventCtx) {
 		ctrl.SFTPPasteRemote(ctx.Window, sessID)
 	}}
 }
@@ -90,15 +95,15 @@ func remoteItemMenu(ctrl *app.Controller, tab *app.Tab, s *app.SFTPState, e sftp
 		}})
 	}
 	items = append(items,
-		gui.MenuItemCfg{ID: "copy", Text: i18n.T("common.copy"), Action: func(_ *gui.MenuItemCfg, ctx gui.EventCtx) {
+		gui.MenuItemCfg{ID: "copy", Text: fileMenuText("common.copy", gui.KeyC), Action: func(_ *gui.MenuItemCfg, ctx gui.EventCtx) {
 			ctrl.SFTPCopyRemote(ctx.Window, sessID, targetPaths())
 		}},
-		gui.MenuItemCfg{ID: "cut", Text: i18n.T("sftp.cut"), Action: func(_ *gui.MenuItemCfg, ctx gui.EventCtx) {
+		gui.MenuItemCfg{ID: "cut", Text: fileMenuText("sftp.cut", gui.KeyX), Action: func(_ *gui.MenuItemCfg, ctx gui.EventCtx) {
 			ctrl.SFTPCutRemote(ctx.Window, sessID, targetPaths())
 		}},
 	)
-	// Paste only appears while the remote clipboard holds paths.
-	if s.HasClipboard() {
+	// Windows may hold files copied from outside Vela.
+	if ctrl.SFTPCanPaste(s) {
 		items = append(items, remotePasteItem(ctrl, sessID))
 	}
 	items = append(items,
@@ -118,7 +123,7 @@ func remoteItemMenu(ctrl *app.Controller, tab *app.Tab, s *app.SFTPState, e sftp
 		gui.MenuItemCfg{ID: "copy_path", Text: i18n.T("sftp.copy_path"), Action: func(_ *gui.MenuItemCfg, ctx gui.EventCtx) {
 			copyPaths(ctx, targetPaths())
 		}},
-		gui.MenuItemCfg{ID: "delete", Text: i18n.T("common.delete"), Action: func(_ *gui.MenuItemCfg, ctx gui.EventCtx) {
+		gui.MenuItemCfg{ID: "delete", Text: fileMenuText("common.delete", gui.KeyD), Action: func(_ *gui.MenuItemCfg, ctx gui.EventCtx) {
 			ctrl.SFTPDeleteRemote(ctx.Window, sessID, targetPaths())
 		}},
 		gui.MenuItemCfg{ID: "rename", Text: i18n.T("common.rename"), Action: func(_ *gui.MenuItemCfg, ctx gui.EventCtx) {
@@ -157,6 +162,8 @@ func remoteItemMenu(ctrl *app.Controller, tab *app.Tab, s *app.SFTPState, e sftp
 					s.ClearRemoteSelection()
 					s.RemoteSelected[name] = true
 				}
+				s.ActiveRemote = true
+				s.RemoteAnchor = name
 			}
 		},
 	}
@@ -171,70 +178,11 @@ func entryNames(paths []string) []string {
 	return out
 }
 
-// localItemMenu builds the right-click menu for one local row.
-func localItemMenu(ctrl *app.Controller, tab *app.Tab, s *app.SFTPState, e localfs.Entry) gui.ContextMenuCfg {
-	sessID := tab.SessID
-	// targetPaths returns the selected paths, falling back to the row
-	// the menu was opened on.
-	targetPaths := func() []string {
-		paths := s.LocalPaths()
-		if len(paths) == 0 {
-			paths = []string{e.Path}
-		}
-		return paths
-	}
-	return gui.ContextMenuCfg{
-		ID:     "sftp-local-item-menu",
-		Sizing: gui.FillFit, // width fills the pane, height hugs the row
-		// The wrapper Column otherwise takes the theme's medium
-		// padding, which inflates every row's spacing.
-		Padding: gui.PaddingNone,
-		Items: []gui.MenuItemCfg{
-			{ID: "upload", Text: i18n.T("sftp.upload"), Action: func(_ *gui.MenuItemCfg, ctx gui.EventCtx) {
-				ctrl.SFTPUploadLocalPaths(ctx.Window, sessID, targetPaths())
-			}},
-			{ID: "copy_path", Text: i18n.T("sftp.copy_path"), Action: func(_ *gui.MenuItemCfg, ctx gui.EventCtx) {
-				copyPaths(ctx, targetPaths())
-			}},
-			gui.MenuSeparator(),
-			{ID: "refresh", Text: i18n.T("common.refresh"), Action: func(_ *gui.MenuItemCfg, ctx gui.EventCtx) {
-				ctrl.SFTPRefreshLocal(ctx.Window, sessID)
-			}},
-		},
-		Content: []gui.View{},
-		OnAnyClick: func(ctx gui.EventCtx) {
-			// Right-click on an unselected row selects only that row
-			// so menu actions apply to it.
-			ev := ctx.Event
-			if ev != nil && ev.Type == gui.EventMouseDown && ev.MouseButton == gui.MouseRight {
-				if !s.LocalSelected[e.Path] {
-					s.LocalSelected = map[string]bool{e.Path: true}
-				}
-			}
-		},
-	}
-}
-
-// localBlankMenu is the right-click menu on empty local pane area.
-func localBlankMenu(ctrl *app.Controller, tab *app.Tab) gui.ContextMenuCfg {
-	sessID := tab.SessID
-	return gui.ContextMenuCfg{
-		ID:      "sftp-local-blank-menu",
-		Sizing:  gui.FillFill,
-		Padding: gui.PaddingNone,
-		Items: []gui.MenuItemCfg{
-			{ID: "refresh", Text: i18n.T("common.refresh"), Action: func(_ *gui.MenuItemCfg, ctx gui.EventCtx) {
-				ctrl.SFTPRefreshLocal(ctx.Window, sessID)
-			}},
-		},
-	}
-}
-
 // remoteBlankMenu is the right-click menu on empty remote pane area.
 func remoteBlankMenu(ctrl *app.Controller, tab *app.Tab, s *app.SFTPState) gui.ContextMenuCfg {
 	sessID := tab.SessID
 	items := []gui.MenuItemCfg{}
-	if s.HasClipboard() {
+	if ctrl.SFTPCanPaste(s) {
 		items = append(items, remotePasteItem(ctrl, sessID))
 	}
 	items = append(items,

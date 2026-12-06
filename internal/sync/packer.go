@@ -10,6 +10,8 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+
+	"github.com/ilaziness/vela/internal/secret"
 )
 
 const (
@@ -21,7 +23,7 @@ const (
 
 func shouldSkipSyncPath(relPath string) bool {
 	base := filepath.Base(relPath)
-	return base == skipLocalStateName
+	return base == skipLocalStateName || strings.EqualFold(base, secret.AutoUnlockFileName) || strings.HasPrefix(strings.ToLower(base), ".vault-auto-unlock-")
 }
 
 // archiveTargetPath joins dstDir with an archive entry name and rejects path escapes.

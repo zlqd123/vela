@@ -79,7 +79,8 @@ func transferStatusText(p transfer.ProgressData) string {
 		parts = append(parts, fmt.Sprintf("%.0f%%",
 			clamp01(float64(p.Transferred)/float64(p.TotalSize))*100))
 	}
-	if p.Rate > 0 {
+	// Rate is bytes per second; below 1 it would only ever print "0 B/s".
+	if p.Rate >= 1 {
 		parts = append(parts, formatRate(p.Rate))
 	}
 	return strings.Join(parts, " ")

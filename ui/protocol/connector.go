@@ -6,6 +6,7 @@ import (
 
 	"github.com/go-gui-org/go-gui/gui"
 
+	"github.com/ilaziness/vela/internal/bookmark"
 	"github.com/ilaziness/vela/internal/termio"
 )
 
@@ -15,10 +16,12 @@ type Draft struct {
 	Payload  any
 }
 
-// Bus lets a form trigger connect/test without knowing the controller.
+// Bus lets a form trigger connect/test/save without knowing the controller.
 type Bus interface {
 	Connect(draft Draft)
 	Test(draft Draft)
+	// SaveBookmark opens the shared editor with an in-memory snapshot.
+	SaveBookmark(draft bookmark.Bookmark)
 	SetStatus(msg string)
 	Window() *gui.Window
 	// Busy reports an in-flight connect/test so forms can disable
