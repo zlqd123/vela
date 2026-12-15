@@ -1,18 +1,19 @@
-// Package sftpui renders the native SFTP file panel that overlays the
-// terminal stage of an SSH session tab. It is a pure view layer: all
-// backend work goes through *app.Controller methods.
+// Package sftpui renders the shared file panel, either as the
+// entire session stage or as an SSH terminal overlay. Backend work
+// goes through *app.Controller methods.
 package sftpui
 
 import (
 	"github.com/go-gui-org/go-gui/gui"
 
 	"github.com/ilaziness/vela/internal/i18n"
+	"github.com/ilaziness/vela/internal/termio"
 	"github.com/ilaziness/vela/ui/app"
 	"github.com/ilaziness/vela/ui/layout"
 )
 
-// View builds the full-panel overlay. It must be placed as the top
-// layer of a gui.Stack covering only the terminal stage.
+// View fills its allocated stage. SSH may place it above a terminal;
+// file protocols use it directly and keep the file interface open.
 func View(w *gui.Window, ctrl *app.Controller, tab *app.Tab) gui.View {
 	sessID := tab.SessID
 	s := ctrl.SFTPStateFor(w, sessID)
@@ -50,8 +51,8 @@ func View(w *gui.Window, ctrl *app.Controller, tab *app.Tab) gui.View {
 	}
 
 	return gui.Column(layout.Flush(gui.ContainerCfg{
-		// Focusable so OpenSFTP can park keyboard focus here (Escape
-		// closes the panel); app.SFTPPanelID is the contract.
+		// OpenSFTP parks keyboard focus here; Escape closes only an SSH
+		// overlay. File protocols keep this as their permanent session stage.
 		ID:           app.SFTPPanelID,
 		Focusable:    true,
 		Sizing:       gui.FillFill,
@@ -90,7 +91,7 @@ func panelKey(ctx gui.EventCtx, ctrl *app.Controller, tab *app.Tab) {
 		case e.KeyCode == gui.KeyEscape:
 			if s := ctrl.SFTPStateFor(ctx.Window, tab.SessID); s != nil && s.DragTargetPane != "" {
 				ctx.Window.MouseCancel()
-			} else {
+			} else if !termio.IsFileProtocol(tab.Protocol) {
 				ctrl.CloseSFTP(ctx.Window, tab.ID)
 			}
 		case ctx.Window.IsFocus(ctx.EffID(app.SFTPPanelID)) &&

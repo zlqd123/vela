@@ -1,6 +1,7 @@
 package app
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"time"
@@ -18,6 +19,8 @@ import (
 	"github.com/ilaziness/vela/internal/termio"
 	"github.com/ilaziness/vela/internal/usererr"
 	"github.com/ilaziness/vela/ui/errtext"
+	"github.com/ilaziness/vela/ui/protocol"
+	filesui "github.com/ilaziness/vela/ui/protocol/files"
 	sshui "github.com/ilaziness/vela/ui/protocol/ssh"
 )
 
@@ -317,15 +320,19 @@ func (c *Controller) startBookmarkDial(w *gui.Window, target paneRef, id string)
 
 func (c *Controller) runConnectBookmark(w *gui.Window, target paneRef, id, key string, gen uint64) {
 	sess, label, err := c.connectBookmarkSync(id)
+	req := reconnectReq{bookmarkID: id, label: label}
+	if err == nil {
+		err = c.prepareFileSession(sess, c.sftpOwnerKey(req))
+		if err != nil {
+			c.discardDialSession(sess)
+			sess = nil
+		}
+	}
 	w.QueueCommand(func(win *gui.Window) {
 		if !c.dialMatches(key, gen) {
-			if sess != nil {
-				_ = sess.Close()
-				c.hub.Unregister(sess.ID())
-			}
+			c.discardDialSession(sess)
 			return
 		}
-		req := reconnectReq{bookmarkID: id, label: label}
 		if err != nil {
 			c.dialFailed(win, target, err, req)
 			c.toastDialErr(win, target, err)
@@ -334,8 +341,7 @@ func (c *Controller) runConnectBookmark(w *gui.Window, target paneRef, id, key s
 		if err := c.attachSession(win, gui.State[State](win), sess, target, req); err != nil {
 			c.dialFailed(win, target, err, req)
 			c.toastDialErr(win, target, err)
-			_ = sess.Close()
-			c.hub.Unregister(sess.ID())
+			c.discardDialSession(sess)
 			return
 		}
 		win.Toast(gui.ToastCfg{
@@ -369,7 +375,7 @@ func (c *Controller) connectBookmarkSync(id string) (termio.Session, string, err
 		return nil, "", usererr.Coded("session.unknown_protocol", "Unknown session protocol: %s", b.Protocol)
 	}
 	switch proto {
-	case termio.ProtocolSSH:
+	case termio.ProtocolSSH, termio.ProtocolSFTP:
 		if sshMgr == nil || globalProxy == nil {
 			return nil, "", errors.New("bookmark dial is not configured")
 		}
@@ -400,9 +406,23 @@ func (c *Controller) connectBookmarkSync(id string) (termio.Session, string, err
 			_ = sshMgr.CloseSession(sessID)
 			return nil, "", ssh.MapUserError(err)
 		}
-		hs := ssh.AsTermio(sess)
+		var hs termio.Session = ssh.AsTermio(sess)
+		if proto == termio.ProtocolSFTP {
+			hs = ssh.AsSFTP(sess)
+		}
 		hub.Register(hs)
 		return hs, label, nil
+	case termio.ProtocolFTP, termio.ProtocolWebDAV:
+		prepared, err := svc.PrepareFileEndpoint(*b)
+		if err != nil {
+			return nil, "", err
+		}
+		entry, ok := c.registry.Get(proto)
+		if !ok || entry.Connect == nil {
+			return nil, "", errors.New("file protocol connector is not configured")
+		}
+		sess, err := entry.Connect.Connect(context.Background(), fileBookmarkDraft(prepared))
+		return sess, label, err
 	case termio.ProtocolSerial:
 		if serialMgr == nil {
 			return nil, "", errors.New("bookmark dial is not configured")
@@ -429,6 +449,12 @@ func (c *Controller) connectBookmarkSync(id string) (termio.Session, string, err
 	default:
 		return nil, "", usererr.Coded("session.unknown_protocol", "Unknown session protocol: %s", b.Protocol)
 	}
+}
+
+func fileBookmarkDraft(b bookmark.Bookmark) protocol.Draft {
+	return protocol.Draft{Protocol: termio.Protocol(b.Protocol), Payload: filesui.Payload{
+		Host: b.Host, Port: b.Port, User: b.User, Password: b.Password,
+	}}
 }
 
 // bookmarkTabLabel is the tab title for a bookmark session: the saved
@@ -460,7 +486,7 @@ func (c *Controller) testBookmarkSync(b bookmark.Bookmark, ctxKey string) error 
 		return usererr.Coded("session.unknown_protocol", "Unknown session protocol: %s", b.Protocol)
 	}
 	switch proto {
-	case termio.ProtocolSSH:
+	case termio.ProtocolSSH, termio.ProtocolSFTP:
 		if sshMgr == nil || globalProxy == nil {
 			return errors.New("bookmark dial is not configured")
 		}
@@ -482,7 +508,20 @@ func (c *Controller) testBookmarkSync(b bookmark.Bookmark, ctxKey string) error 
 		if err != nil {
 			return ssh.MapUserError(err)
 		}
+		if proto == termio.ProtocolSFTP {
+			return ssh.MapUserError(sshMgr.TestSFTP(hops, proxy, ctxKey))
+		}
 		return ssh.MapUserError(sshMgr.TestConnect(hops, proxy, ctxKey))
+	case termio.ProtocolFTP, termio.ProtocolWebDAV:
+		prepared, err := svc.PrepareFileEndpoint(b)
+		if err != nil {
+			return err
+		}
+		entry, ok := c.registry.Get(proto)
+		if !ok || entry.Connect == nil {
+			return errors.New("file protocol connector is not configured")
+		}
+		return entry.Connect.Test(context.Background(), fileBookmarkDraft(prepared))
 	case termio.ProtocolSerial:
 		if serialMgr == nil {
 			return errors.New("bookmark dial is not configured")

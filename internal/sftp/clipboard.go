@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"os"
 	"path"
 	"path/filepath"
@@ -14,11 +15,11 @@ import (
 	"sort"
 	"strings"
 
-	pkgsftp "github.com/pkg/sftp"
 	"go.uber.org/zap"
 
 	"github.com/ilaziness/vela/internal/applog"
 	"github.com/ilaziness/vela/internal/localfs"
+	"github.com/ilaziness/vela/internal/remotefs"
 	"github.com/ilaziness/vela/internal/transfer"
 	"github.com/ilaziness/vela/internal/usererr"
 	"github.com/ilaziness/vela/internal/utils"
@@ -80,9 +81,12 @@ func (m *Manager) ClipboardConflicts(sessionID string, request ClipboardTransfer
 		} else {
 			_, statErr = client.Lstat(path.Join(request.Destination, name))
 		}
-		if statErr == nil {
+		switch {
+		case statErr == nil:
 			conflicts = append(conflicts, name)
-		} else if !os.IsNotExist(statErr) {
+		case request.FromRemote && !os.IsNotExist(statErr):
+			return nil, statErr
+		case !request.FromRemote && !errors.Is(statErr, fs.ErrNotExist):
 			return nil, statErr
 		}
 	}
@@ -160,7 +164,7 @@ func (m *Manager) TransferClipboard(ctx context.Context, sessionID string, reque
 	return nil
 }
 
-func snapshotClipboard(ctx context.Context, client *pkgsftp.Client, source string, remote bool) (clipboardTree, error) {
+func snapshotClipboard(ctx context.Context, client remotefs.Client, source string, remote bool) (clipboardTree, error) {
 	if remote {
 		source = path.Clean(source)
 	} else {
@@ -255,7 +259,7 @@ func snapshotClipboard(ctx context.Context, client *pkgsftp.Client, source strin
 	return tree, nil
 }
 
-func (m *Manager) transferClipboardTree(ctx context.Context, client *pkgsftp.Client, sessionID string, request ClipboardTransfer, tree clipboardTree) error {
+func (m *Manager) transferClipboardTree(ctx context.Context, client remotefs.Client, sessionID string, request ClipboardTransfer, tree clipboardTree) error {
 	var stageDir, destination, staged string
 	var err error
 	if request.FromRemote {
@@ -359,7 +363,7 @@ func (m *Manager) transferClipboardTree(ctx context.Context, client *pkgsftp.Cli
 	return ctx.Err()
 }
 
-func copyClipboardTree(ctx context.Context, client *pkgsftp.Client, tree clipboardTree, staged string, fromRemote bool, tracker *transfer.Tracker) error {
+func copyClipboardTree(ctx context.Context, client remotefs.Client, tree clipboardTree, staged string, fromRemote bool, tracker *transfer.Tracker) error {
 	for _, node := range tree.Nodes {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -428,9 +432,9 @@ func (r *clipboardContextReader) Read(buffer []byte) (int, error) {
 	return r.reader.Read(buffer)
 }
 
-func installClipboardRemote(client *pkgsftp.Client, staged, destination, stageDir string, overwrite bool) (bool, error) {
+func installClipboardRemote(client remotefs.Client, staged, destination, stageDir string, overwrite bool) (bool, error) {
 	_, err := client.Lstat(destination)
-	if os.IsNotExist(err) {
+	if errors.Is(err, fs.ErrNotExist) {
 		return false, client.Rename(staged, destination)
 	}
 	if err != nil {

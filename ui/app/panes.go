@@ -193,6 +193,9 @@ func (c *Controller) SetPaneLayout(w *gui.Window, tabID string, layout PaneLayou
 		return
 	}
 	tab.EnsurePanes()
+	if tabHasFileSession(tab) {
+		return
+	}
 	if tab.Layout == layout {
 		return
 	}
@@ -411,6 +414,9 @@ func (c *Controller) MovePaneTo(st *State, srcTabID string, srcPane int, dstTabI
 	}
 	src.EnsurePanes()
 	dst.EnsurePanes()
+	if tabHasFileSession(src) || tabHasFileSession(dst) {
+		return
+	}
 	if srcPane < 0 || srcPane >= len(src.Panes) || dstPane < 0 || dstPane >= len(dst.Panes) {
 		return
 	}
@@ -586,12 +592,16 @@ func (c *Controller) ReconnectPane(w *gui.Window, tabID string, paneIdx int) {
 
 	go func() {
 		sess, err := entry.Connect.Connect(context.Background(), req.draft)
+		if err == nil {
+			err = c.prepareFileSession(sess, c.sftpOwnerKey(req))
+			if err != nil {
+				c.discardDialSession(sess)
+				sess = nil
+			}
+		}
 		w.QueueCommand(func(w *gui.Window) {
 			if !c.dialMatches(key, gen) {
-				if sess != nil {
-					_ = sess.Close()
-					c.hub.Unregister(sess.ID())
-				}
+				c.discardDialSession(sess)
 				return
 			}
 			if err != nil {
@@ -601,8 +611,7 @@ func (c *Controller) ReconnectPane(w *gui.Window, tabID string, paneIdx int) {
 			}
 			s := gui.State[State](w)
 			if err := c.attachSession(w, s, sess, target, req); err != nil {
-				_ = sess.Close()
-				c.hub.Unregister(sess.ID())
+				c.discardDialSession(sess)
 				c.dialFailed(w, target, err, req)
 				c.toastDialErr(w, target, err)
 				return

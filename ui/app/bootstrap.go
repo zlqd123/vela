@@ -26,6 +26,7 @@ import (
 	"github.com/ilaziness/vela/internal/updater"
 	"github.com/ilaziness/vela/internal/usererr"
 	"github.com/ilaziness/vela/ui/protocol"
+	filesui "github.com/ilaziness/vela/ui/protocol/files"
 	serialui "github.com/ilaziness/vela/ui/protocol/serial"
 	sshui "github.com/ilaziness/vela/ui/protocol/ssh"
 )
@@ -103,6 +104,9 @@ func Bootstrap(commandsLoader command.LocaleLoader) (*Runtime, error) {
 
 	reg := protocol.NewRegistry()
 	reg.Register(sshui.Entry(sshMgr, hub, logger, globalProxy))
+	reg.Register(sshui.SFTPEntry(sshMgr, hub, logger, globalProxy))
+	reg.Register(filesui.Entry(termio.ProtocolFTP, hub))
+	reg.Register(filesui.Entry(termio.ProtocolWebDAV, hub))
 	reg.Register(serialui.Entry(serialMgr, hub))
 
 	bmSvc := bookmark.New(logger, db, func(reason string) (string, error) {

@@ -1,6 +1,6 @@
 package sshui
 
-// Payload is the SSH connect form state stored in protocol.Draft.Payload.
+// Payload holds the shared SSH/SFTP credentials in protocol.Draft.Payload.
 type Payload struct {
 	Host        string
 	Port        int
@@ -11,7 +11,7 @@ type Payload struct {
 	CertPath    string
 }
 
-// DefaultPayload returns a blank SSH form with port 22.
+// DefaultPayload returns blank SSH/SFTP credentials with port 22.
 func DefaultPayload() Payload {
 	return Payload{Port: 22}
 }

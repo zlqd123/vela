@@ -27,32 +27,27 @@ const (
 )
 
 // TabRail is the right-side tool strip bound to the active live
-// session tab. Commands is available for every protocol; SFTP /
-// performance / tunnel / transfer stay SSH-only.
+// session tab. File protocols keep only transfers; terminal sessions keep
+// commands and SSH adds its file, performance and tunnel controls.
 func TabRail(ctrl *app.Controller, tab *app.Tab) gui.View {
 	th := gui.CurrentTheme()
 	isSSH := tab.Protocol == termio.ProtocolSSH
-
-	commandsBtn := toolBtn(toolCommands, gui.IconCode, i18n.T("shell.tools.commands"), th, tab.CommandsOpen, func(ctx gui.EventCtx) {
-		ctx.Consume()
-		ctrl.TogglePanel(ctx.Window, tab.ID, app.PanelCommands)
-	})
-
-	// The SFTP toggle only exists for connected SSH sessions; other
-	// tabs keep the slot empty rather than showing a dead button.
-	var sftpBtn gui.View
-	if app.SFTPControls(tab) {
-		sftpBtn = toolBtn(toolSFTP, gui.IconFolderOpen, i18n.T("shell.tools.sftp"), th, tab.SFTPOpen, func(ctx gui.EventCtx) {
+	isFiles := termio.IsFileProtocol(tab.Protocol)
+	var content []gui.View
+	if !isFiles {
+		content = append(content, toolBtn(toolCommands, gui.IconCode, i18n.T("shell.tools.commands"), th, tab.CommandsOpen, func(ctx gui.EventCtx) {
+			ctx.Consume()
+			ctrl.TogglePanel(ctx.Window, tab.ID, app.PanelCommands)
+		}))
+	}
+	if isSSH && app.SFTPControls(tab) {
+		content = append(content, toolBtn(toolSFTP, gui.IconFolderOpen, i18n.T("shell.tools.sftp"), th, tab.SFTPOpen, func(ctx gui.EventCtx) {
 			ctx.Consume()
 			ctrl.ToggleSFTP(ctx.Window, tab.ID)
-		})
+		}))
 	}
-
-	var sshTools []gui.View
 	if isSSH {
-		// The three SSH side panels share the stage width, so
-		// TogglePanel keeps at most one of them open per tab.
-		sshTools = []gui.View{
+		content = append(content,
 			toolBtn(toolPerf, gui.IconActivity, i18n.T("shell.tools.perf"), th, tab.PerfOpen, func(ctx gui.EventCtx) {
 				ctx.Consume()
 				ctrl.TogglePanel(ctx.Window, tab.ID, app.PanelPerf)
@@ -61,18 +56,14 @@ func TabRail(ctrl *app.Controller, tab *app.Tab) gui.View {
 				ctx.Consume()
 				ctrl.TogglePanel(ctx.Window, tab.ID, app.PanelTunnel)
 			}),
-			toolBtn(toolTransfer, gui.IconListTask, i18n.T("shell.tools.transfer"), th, tab.TransferOpen, func(ctx gui.EventCtx) {
-				ctx.Consume()
-				ctrl.TogglePanel(ctx.Window, tab.ID, app.PanelTransfer)
-			}),
-		}
+		)
 	}
-
-	content := []gui.View{commandsBtn}
-	if sftpBtn != nil {
-		content = append(content, sftpBtn)
+	if isSSH || isFiles {
+		content = append(content, toolBtn(toolTransfer, gui.IconListTask, i18n.T("shell.tools.transfer"), th, tab.TransferOpen, func(ctx gui.EventCtx) {
+			ctx.Consume()
+			ctrl.TogglePanel(ctx.Window, tab.ID, app.PanelTransfer)
+		}))
 	}
-	content = append(content, sshTools...)
 
 	return gui.Column(layout.Flush(gui.ContainerCfg{
 		ID:      "tool-rail",

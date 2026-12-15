@@ -118,10 +118,12 @@ func prepareDraftForSave(st *State) (bookmark.Bookmark, error) {
 	if b.GroupName == "" {
 		b.GroupName = bookmark.DefaultGroupName
 	}
-	if b.Protocol == "ssh" {
+	if b.Protocol == "ssh" || fileProtocol(b.Protocol) {
 		if err := bookmark.ValidateProxy(b); err != nil {
 			return b, err
 		}
+	}
+	if b.Protocol == "ssh" {
 		m, err := parseEnvLines(st.EnvText)
 		if err != nil {
 			return b, err
@@ -135,6 +137,16 @@ func prepareDraftForSave(st *State) (bookmark.Bookmark, error) {
 		b.EnvVars = ""
 		b.StartupCmd = ""
 		b.Term = ""
+		if fileProtocol(b.Protocol) {
+			b.Charset = ""
+		}
+	}
+	if passwordFileProtocol(b.Protocol) {
+		clearSerialFields(&b)
+		clearFileSSHOptions(&b)
+		if b.Port == 0 {
+			b.Port = defaultFilePort(b.Protocol, b.Host)
+		}
 	}
 	return b, nil
 }

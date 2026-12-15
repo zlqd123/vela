@@ -45,19 +45,25 @@ func mainPane(w *gui.Window, ctrl *app.Controller, st *app.State) gui.View {
 	switch {
 	case tab == nil:
 		body = gui.Label(i18n.T("shell.tab.open_hint"), th.TextStyleSecondary)
+	case tab.Kind == app.TabSession && termio.IsFileProtocol(tab.Protocol):
+		body = sftpui.View(w, ctrl, tab)
 	case tab.Kind == app.TabSession:
 		body = session.TerminalPane(w, ctrl, tab)
 	default:
 		body = session.FormHost(w, ctrl, tab)
 	}
 
-	// [terminal] [side panel?] | [tool rail?] — the rail belongs to any
-	// live connected session. Commands is protocol-agnostic; sftp /
-	// perf / tunnel / transfers stay SSH-only. The SFTP panel stacks
-	// over the whole stage; the rail and tab bar stay visible and the
-	// terminal keeps running underneath.
+	// File protocols own the stage directly; SSH keeps its file overlay over
+	// the terminal. The transfer queue docks beside the file stage so
+	// both the files and active transfers remain visible.
 	if tab != nil && tab.Kind == app.TabSession && tab.SessID != "" {
 		stage := body
+		if termio.IsFileProtocol(tab.Protocol) && tab.TransferOpen {
+			stage = gui.Row(flush(gui.ContainerCfg{
+				Sizing:  gui.FillFill,
+				Content: []gui.View{stage, transferui.TransferPanel(ctrl, tab)},
+			}))
+		}
 		if tab.Protocol == termio.ProtocolSSH {
 			if tab.PerfOpen {
 				stage = gui.Row(flush(gui.ContainerCfg{
@@ -87,7 +93,7 @@ func mainPane(w *gui.Window, ctrl *app.Controller, st *app.State) gui.View {
 				}))
 			}
 		}
-		if tab.CommandsOpen {
+		if !termio.IsFileProtocol(tab.Protocol) && tab.CommandsOpen {
 			stage = gui.Row(flush(gui.ContainerCfg{
 				Sizing:  gui.FillFill,
 				Content: []gui.View{stage, session.CommandsPanel(ctrl, tab)},

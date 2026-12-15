@@ -100,7 +100,7 @@ func (c *Controller) ToggleSFTP(w *gui.Window, tabID string) {
 	if tab == nil || tab.Kind != TabSession || tab.SessID == "" {
 		return
 	}
-	if tab.Protocol != termio.ProtocolSSH {
+	if !SFTPControls(tab) {
 		c.SetStatus(i18n.T("sftp.unsupported"))
 		return
 	}
@@ -113,7 +113,8 @@ func (c *Controller) ToggleSFTP(w *gui.Window, tabID string) {
 
 // SFTPControls reports whether the tab may show the SFTP panel.
 func SFTPControls(tab *Tab) bool {
-	return tab != nil && tab.Kind == TabSession && tab.SessID != "" && tab.Protocol == termio.ProtocolSSH
+	return tab != nil && tab.Kind == TabSession && tab.SessID != "" &&
+		(tab.Protocol == termio.ProtocolSSH || termio.IsFileProtocol(tab.Protocol))
 }
 
 // OpenSFTP shows the panel for the tab's session. The terminal keeps
@@ -138,7 +139,9 @@ func (c *Controller) OpenSFTP(w *gui.Window, tabID string) {
 	// per-frame fixup would move focus to the first tab stop in the
 	// window (the quick-connect refresh button). Claim the panel
 	// instead; it is Focusable and keeps Escape working.
-	w.SetFocus(SFTPPanelID)
+	if st.ActiveTab == tabID {
+		w.SetFocus(SFTPPanelID)
+	}
 	ownerKey := s.OwnerKey
 	go c.initSFTP(w, sessID, ownerKey)
 }
@@ -147,7 +150,7 @@ func (c *Controller) OpenSFTP(w *gui.Window, tabID string) {
 func (c *Controller) CloseSFTP(w *gui.Window, tabID string) {
 	st := gui.State[State](w)
 	tab := st.TabByID(tabID)
-	if tab == nil {
+	if tab == nil || termio.IsFileProtocol(tab.Protocol) {
 		return
 	}
 	tab.SFTPOpen = false
@@ -275,6 +278,7 @@ func (c *Controller) refreshRemote(w *gui.Window, sessID, dir string) {
 				if s.Status == SFTPLoading {
 					s.Status = SFTPError
 				}
+				s.Err = errtext.Text(err)
 				c.toast(gui.ToastError, "", errtext.Text(err))
 				return
 			}

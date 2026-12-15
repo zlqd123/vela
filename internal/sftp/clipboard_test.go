@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"io"
+	"io/fs"
 	"net"
 	"os"
 	"path"
@@ -132,7 +133,11 @@ func TestClipboardCrossPaneCopyAndCutFilesAndDirectories(t *testing.T) {
 					} else {
 						_, err = os.Stat(source)
 					}
-					if move && !os.IsNotExist(err) || !move && err != nil {
+					notExist := os.IsNotExist
+					if remote {
+						notExist = func(err error) bool { return errors.Is(err, fs.ErrNotExist) }
+					}
+					if move && !notExist(err) || !move && err != nil {
 						t.Errorf("source %s move=%v err=%v", source, move, err)
 					}
 				}
@@ -228,7 +233,7 @@ func TestClipboardPartialDirectoryFailureKeepsWholeSourceAndOldTarget(t *testing
 	if getLocal(t, filepath.Join(source, "a.txt")) != "a" || getLocal(t, filepath.Join(source, "b.txt")) != "b" || getRemote(t, client, "/destination/资料/old.txt") != "old" {
 		t.Fatal("partial failure removed data")
 	}
-	if _, err := client.Stat("/destination/资料/a.txt"); !os.IsNotExist(err) {
+	if _, err := client.Stat("/destination/资料/a.txt"); !errors.Is(err, fs.ErrNotExist) {
 		t.Fatalf("partial target installed: %v", err)
 	}
 }

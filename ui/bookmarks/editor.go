@@ -30,18 +30,19 @@ func editor(w *gui.Window, d *Deps) gui.View {
 	}
 
 	isSerial := st.Draft.Protocol == "serial"
+	isFile := fileProtocol(st.Draft.Protocol)
 	tabOpts := []gui.SegmentOption{
 		{Label: i18n.T("bookmark.tab.basic"), Value: tabBasic},
 		{Label: i18n.T("bookmark.tab.connection"), Value: tabConnection},
 	}
 	if !isSerial {
-		tabOpts = append(tabOpts,
-			gui.SegmentOption{Label: i18n.T("bookmark.tab.auth"), Value: tabAuth},
-			gui.SegmentOption{Label: i18n.T("bookmark.tab.session"), Value: tabSession},
-		)
+		tabOpts = append(tabOpts, gui.SegmentOption{Label: i18n.T("bookmark.tab.auth"), Value: tabAuth})
+		if !isFile {
+			tabOpts = append(tabOpts, gui.SegmentOption{Label: i18n.T("bookmark.tab.session"), Value: tabSession})
+		}
 	}
 	active := st.ActiveTab
-	if isSerial && (active == tabAuth || active == tabSession) {
+	if (isSerial && active == tabAuth) || ((isSerial || isFile) && active == tabSession) {
 		active = tabConnection
 		st.ActiveTab = active
 	}
@@ -458,11 +459,16 @@ func tabConnectionBody(st *State) gui.View {
 		proto = "ssh"
 	}
 	rows := []gui.View{
+		gui.Text(gui.TextCfg{ID: "bm-connection-method", Text: i18n.T("session.connection_method"), TextStyle: gui.CurrentTheme().TextStyleLabel}),
 		gui.SegmentedControl(gui.SegmentedControlCfg{
-			ID:    "bm-proto",
-			Value: proto,
+			ID:      "bm-proto",
+			A11YCfg: gui.A11YCfg{A11YLabel: i18n.T("session.connection_method")},
+			Value:   proto,
 			Options: []gui.SegmentOption{
 				{Label: i18n.T("session.protocol.ssh"), Value: "ssh"},
+				{Label: i18n.T("session.protocol.sftp"), Value: "sftp"},
+				{Label: i18n.T("session.protocol.ftp"), Value: "ftp"},
+				{Label: i18n.T("session.protocol.webdav"), Value: "webdav"},
 				{Label: i18n.T("session.protocol.serial"), Value: "serial"},
 			},
 			Sizing: gui.FitFit,
@@ -473,20 +479,25 @@ func tabConnectionBody(st *State) gui.View {
 					return
 				}
 				switchProtocol(&s.Draft, v)
-				s.EnvText = ""
-				s.HasPassword = false
-				s.HasKeyPassword = false
-				s.HasProxyPass = false
+				if v == "serial" || fileProtocol(v) {
+					s.EnvText = ""
+				}
+				s.HasPassword = s.Draft.Password == bookmark.PasswordMask
+				s.HasKeyPassword = s.Draft.PrivateKeyPassword == bookmark.PasswordMask
+				s.HasProxyPass = s.Draft.ProxyPassword == bookmark.PasswordMask
 				s.Dirty = true
-				if v == "serial" && (s.ActiveTab == tabAuth || s.ActiveTab == tabSession) {
+				if (v == "serial" && s.ActiveTab == tabAuth) || ((v == "serial" || fileProtocol(v)) && s.ActiveTab == tabSession) {
 					s.ActiveTab = tabConnection
 				}
 			},
 		}),
 	}
-	if b.Protocol == "serial" {
+	switch {
+	case b.Protocol == "serial":
 		rows = append(rows, serialFields(st)...)
-	} else {
+	case passwordFileProtocol(b.Protocol):
+		rows = append(rows, fileConnFields(st)...)
+	default:
 		rows = append(rows, sshConnFields(st)...)
 	}
 	return gui.Column(layout.Flush(gui.ContainerCfg{
@@ -497,19 +508,32 @@ func tabConnectionBody(st *State) gui.View {
 }
 
 func switchProtocol(b *bookmark.Bookmark, proto string) {
+	previous := b.Protocol
 	b.Protocol = proto
-	if proto == "serial" {
+	switch {
+	case proto == "serial":
 		clearSSHFields(b)
 		emptySerialDefaults(b)
-	} else {
+	case passwordFileProtocol(proto):
 		clearSerialFields(b)
-		if b.Port <= 0 {
+		clearFileSSHOptions(b)
+		if b.Port <= 0 || b.Port == 22 || (passwordFileProtocol(previous) && b.Port == defaultFilePort(previous, b.Host)) {
+			b.Port = defaultFilePort(proto, b.Host)
+		}
+	default:
+		clearSerialFields(b)
+		if b.Port <= 0 || (passwordFileProtocol(previous) && b.Port == defaultFilePort(previous, b.Host)) {
 			b.Port = 22
 		}
 		if b.ProxyMode == "" {
 			b.ProxyMode = "inherit"
 		}
-		if b.Charset == "" {
+		if proto == "sftp" {
+			b.StartupCmd = ""
+			b.EnvVars = ""
+			b.Term = ""
+			b.Charset = ""
+		} else if b.Charset == "" {
 			b.Charset = "utf-8"
 		}
 	}
@@ -550,7 +574,7 @@ func sshConnFields(st *State) []gui.View {
 	return rows
 }
 
-func jumpSelect(st *State) gui.View {
+func jumpSelectOptions(st *State) []gui.SelectOption {
 	opts := []gui.SelectOption{{Label: i18n.T("bookmark.field.proxy_jump_placeholder"), Value: ""}}
 	self := st.Draft.ID
 	for _, g := range st.Groups {
@@ -568,11 +592,15 @@ func jumpSelect(st *State) gui.View {
 			opts = append(opts, gui.SelectOption{Label: label, Value: b.ID})
 		}
 	}
+	return opts
+}
+
+func jumpSelect(st *State) gui.View {
 	return gui.Select(gui.SelectCfg{
 		ID:       "bm-jump",
 		Label:    i18n.T("bookmark.field.proxy_jump"),
 		Selected: []string{st.Draft.ProxyJumpID},
-		Options:  opts,
+		Options:  jumpSelectOptions(st),
 		Sizing:   gui.FillFit,
 		OnSelect: func(vals []string, ctx gui.EventCtx) {
 			ctx.Consume()
@@ -756,6 +784,9 @@ func serialFields(st *State) []gui.View {
 }
 
 func tabAuthBody(d *Deps, st *State) gui.View {
+	if passwordFileProtocol(st.Draft.Protocol) {
+		return fileAuthBody(st)
+	}
 	b := &st.Draft
 	keyOpts := []gui.SelectOption{{Label: i18n.T("bookmark.field.app_key_none"), Value: ""}}
 	for _, k := range st.Keys {
@@ -786,14 +817,7 @@ func tabAuthBody(d *Deps, st *State) gui.View {
 				s.Dirty = true
 			},
 		}),
-		formRow("bm-password", i18n.T("bookmark.field.password"),
-			secretInputValue(b.Password),
-			secretPlaceholder(st.HasPassword, i18n.T("bookmark.field.password_placeholder")),
-			true, func(v string) {
-				if applySecretInput(&b.Password, &st.HasPassword, v) {
-					st.Dirty = true
-				}
-			}),
+		passwordField(st),
 		gui.Select(gui.SelectCfg{
 			ID: "bm-app-key", Label: i18n.T("bookmark.field.app_key"),
 			Selected: []string{b.SshKeyID},

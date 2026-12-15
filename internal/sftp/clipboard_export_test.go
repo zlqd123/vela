@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"io"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"strings"
@@ -103,7 +104,7 @@ func TestClipboardExportMoveSuccessAndDuplicateCallback(t *testing.T) {
 		}
 	}
 	for _, source := range []string{"/source/数据.txt", "/source/tree"} {
-		if _, err := client.Lstat(source); !os.IsNotExist(err) {
+		if _, err := client.Lstat(source); !errors.Is(err, fs.ErrNotExist) {
 			t.Fatalf("moved original %s still exists: %v", source, err)
 		}
 	}

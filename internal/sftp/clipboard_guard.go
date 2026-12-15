@@ -2,16 +2,31 @@ package sftp
 
 import (
 	"errors"
+	"io/fs"
 	"os"
 	"path"
 	"strings"
 
-	pkgsftp "github.com/pkg/sftp"
+	"github.com/ilaziness/vela/internal/remotefs"
 )
 
 // validateRemotePaste resolves aliases before existing copy/move code can
 // replace destinations. In particular, no target may contain another source.
-func validateRemotePaste(client *pkgsftp.Client, sources []string, destination string) error {
+func validateRemotePaste(client remotefs.Client, sources []string, destination string, preserveLinks bool) error {
+	resolveEntry := func(name string) (string, error) {
+		name = path.Clean(name)
+		if preserveLinks {
+			info, err := client.Lstat(name)
+			if err != nil {
+				return "", err
+			}
+			if info.Mode()&os.ModeSymlink != 0 {
+				parent, err := resolveRemotePastePath(client, path.Dir(name))
+				return path.Join(parent, path.Base(name)), err
+			}
+		}
+		return resolveRemotePastePath(client, name)
+	}
 	destReal, err := resolveRemotePastePath(client, destination)
 	if err != nil {
 		return err
@@ -19,7 +34,7 @@ func validateRemotePaste(client *pkgsftp.Client, sources []string, destination s
 	var realSources, targets []string
 	seen := map[string]bool{}
 	for _, source := range sources {
-		real, err := resolveRemotePastePath(client, source)
+		real, err := resolveEntry(source)
 		if err != nil {
 			return err
 		}
@@ -32,11 +47,11 @@ func validateRemotePaste(client *pkgsftp.Client, sources []string, destination s
 		}
 		seen[target] = true
 		if _, err := client.Lstat(target); err == nil {
-			target, err = resolveRemotePastePath(client, target)
+			target, err = resolveEntry(target)
 			if err != nil {
 				return err
 			}
-		} else if !os.IsNotExist(err) {
+		} else if !errors.Is(err, fs.ErrNotExist) {
 			return err
 		}
 		realSources, targets = append(realSources, real), append(targets, target)
@@ -56,7 +71,7 @@ func validateRemotePaste(client *pkgsftp.Client, sources []string, destination s
 
 // Some servers implement REALPATH by cleaning lexical components only, so
 // follow each symbolic link explicitly rather than trusting REALPATH alone.
-func resolveRemotePastePath(client *pkgsftp.Client, source string) (string, error) {
+func resolveRemotePastePath(client remotefs.Client, source string) (string, error) {
 	clean, err := client.RealPath(source)
 	if err != nil {
 		return "", err

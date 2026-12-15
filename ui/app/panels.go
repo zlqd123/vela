@@ -31,7 +31,11 @@ func (c *Controller) TogglePanel(w *gui.Window, tabID string, kind PanelKind) {
 	if tab == nil || tab.Kind != TabSession || tab.SessID == "" {
 		return
 	}
-	if kind != PanelCommands && tab.Protocol != termio.ProtocolSSH {
+	if termio.IsFileProtocol(tab.Protocol) {
+		if kind != PanelTransfer {
+			return
+		}
+	} else if kind != PanelCommands && tab.Protocol != termio.ProtocolSSH {
 		return
 	}
 	switch kind {

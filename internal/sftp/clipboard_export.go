@@ -11,7 +11,7 @@ import (
 	"strings"
 	"sync"
 
-	pkgsftp "github.com/pkg/sftp"
+	"github.com/ilaziness/vela/internal/remotefs"
 
 	"github.com/ilaziness/vela/internal/localfs"
 )
@@ -26,7 +26,7 @@ type ClipboardExport struct {
 
 type clipboardExportState struct {
 	manager   *Manager
-	client    *pkgsftp.Client
+	client    remotefs.Client
 	sessionID string
 	stageDir  string
 	stageInfo os.FileInfo
@@ -189,7 +189,7 @@ func (state *clipboardExportState) finish(ctx context.Context) error {
 	return nil
 }
 
-func clipboardExportClient(m *Manager, sessionID string, original *pkgsftp.Client) error {
+func clipboardExportClient(m *Manager, sessionID string, original remotefs.Client) error {
 	client, err := m.getSftpClient(sessionID)
 	if err != nil {
 		return err
@@ -214,7 +214,7 @@ func clipboardExportStage(stageDir string, original os.FileInfo) (os.FileInfo, e
 	return info, nil
 }
 
-func checkClipboardExportSources(ctx context.Context, client *pkgsftp.Client, trees []clipboardTree) error {
+func checkClipboardExportSources(ctx context.Context, client remotefs.Client, trees []clipboardTree) error {
 	for _, tree := range trees {
 		current, err := snapshotClipboardExport(ctx, client, tree.Source)
 		if err != nil {
@@ -227,7 +227,7 @@ func checkClipboardExportSources(ctx context.Context, client *pkgsftp.Client, tr
 	return ctx.Err()
 }
 
-func snapshotClipboardExport(ctx context.Context, client *pkgsftp.Client, source string) (clipboardTree, error) {
+func snapshotClipboardExport(ctx context.Context, client remotefs.Client, source string) (clipboardTree, error) {
 	if !path.IsAbs(source) || path.Clean(source) == "/" {
 		return clipboardTree{}, errors.New("clipboard export requires absolute non-root remote sources")
 	}

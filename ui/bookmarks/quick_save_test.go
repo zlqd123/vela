@@ -25,6 +25,9 @@ func TestQuickFormSaveReviewsAndPersistsBookmark(t *testing.T) {
 		{"ssh", "ssh-save", sshui.Form, protocol.Draft{Protocol: termio.ProtocolSSH, Payload: &sshui.Payload{
 			Host: "quick.example.invalid", Port: 2222, User: "quick-user", Password: "quick-test-secret",
 		}}},
+		{"sftp", "ssh-save", sshui.Form, protocol.Draft{Protocol: termio.ProtocolSFTP, Payload: &sshui.Payload{
+			Host: "quick.example.invalid", Port: 2222, User: "quick-user", Password: "quick-test-secret",
+		}}},
 		{"serial", "serial-save", func(bus protocol.Bus, draft *protocol.Draft) gui.View {
 			return serialui.Form(bus, draft, nil)
 		}, protocol.Draft{Protocol: termio.ProtocolSerial, Payload: &serialui.Payload{
@@ -49,7 +52,7 @@ func TestQuickFormSaveReviewsAndPersistsBookmark(t *testing.T) {
 			if st.Draft.GroupName != bookmark.DefaultGroupName || st.Draft.Title == "" {
 				t.Fatal("quick save did not supply an editable title and default group")
 			}
-			if tc.name == "ssh" {
+			if tc.name == "ssh" || tc.name == "sftp" {
 				if st.Draft.Host != "quick.example.invalid" || st.Draft.Port != 2222 || st.Draft.User != "quick-user" || st.Draft.Password != "quick-test-secret" {
 					t.Fatal("SSH form snapshot was not preserved")
 				}
@@ -93,7 +96,7 @@ func TestQuickFormSaveReviewsAndPersistsBookmark(t *testing.T) {
 			if got.Title != "reviewed-"+tc.name || got.Protocol != tc.name {
 				t.Fatal("reviewed quick draft did not survive database reopen")
 			}
-			if tc.name == "ssh" && got.Password != "quick-test-secret" {
+			if (tc.name == "ssh" || tc.name == "sftp") && got.Password != "quick-test-secret" {
 				t.Fatal("encrypted quick SSH password did not survive reopen")
 			}
 			if tc.name == "serial" && (got.SerialDevice != "COM7" || got.BaudRate != 115200) {

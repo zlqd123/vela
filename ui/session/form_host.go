@@ -13,7 +13,7 @@ import (
 const connectFormMaxWidth float32 = 480
 
 // FormHost fills the main pane edge-to-edge; the form is centered
-// horizontally and pinned to the top so SSH/serial swaps do not jump
+// horizontally and pinned to the top so connection-method swaps do not jump
 // the protocol switcher (no floating card / rounded panel).
 func FormHost(w *gui.Window, ctrl *app.Controller, tab *app.Tab) gui.View {
 	th := gui.CurrentTheme()
@@ -29,10 +29,13 @@ func FormHost(w *gui.Window, ctrl *app.Controller, tab *app.Tab) gui.View {
 			Disabled: !e.Enabled,
 		})
 	}
-	proto := string(tab.Protocol)
-	if proto == "" {
-		proto = string(termio.ProtocolSSH)
+	if tab.Protocol == "" {
+		tab.Protocol = termio.ProtocolSSH
 	}
+	if tab.Draft.Protocol == "" {
+		tab.Draft.Protocol = tab.Protocol
+	}
+	proto := string(tab.Protocol)
 
 	body := gui.Label(i18n.T("shell.protocol.unimplemented"), th.TextStyleSecondary)
 	if e, ok := reg.Get(tab.Protocol); ok && e.Enabled && e.Form != nil {
@@ -45,26 +48,35 @@ func FormHost(w *gui.Window, ctrl *app.Controller, tab *app.Tab) gui.View {
 		Spacing: gui.SpacingLarge,
 		HAlign:  gui.HAlignStart,
 		Content: []gui.View{
-			gui.Row(layout.Flush(gui.ContainerCfg{
-				Sizing: gui.FillFit,
-				HAlign: gui.HAlignCenter,
+			gui.Column(layout.Flush(gui.ContainerCfg{
+				Sizing:  gui.FillFit,
+				HAlign:  gui.HAlignCenter,
+				Spacing: gui.SpacingSmall,
 				Content: []gui.View{
+					gui.Label(i18n.T("session.connection_method"), th.TextStyleSecondary),
 					gui.SegmentedControl(gui.SegmentedControlCfg{
-						ID:      "connect-proto-" + tab.ID,
-						Value:   proto,
-						Options: opts,
-						Sizing:  gui.FitFit,
+						ID:       "connect-proto-" + tab.ID,
+						Value:    proto,
+						Options:  opts,
+						Sizing:   gui.FitFit,
+						Disabled: st.Busy || formBusy,
+						A11YCfg:  gui.A11YCfg{A11YLabel: i18n.T("session.connection_method")},
 						OnSelect: func(v string, ctx gui.EventCtx) {
 							ctx.Consume()
 							p := termio.Protocol(v)
 							entry, ok := reg.Get(p)
-							if !ok || !entry.Enabled {
+							if !ok || !entry.Enabled || p == tab.Protocol {
 								return
 							}
+							// SSH and SFTP share credentials and the same form payload.
+							shared := isSSHMethod(tab.Protocol) && isSSHMethod(p)
 							tab.Protocol = p
-							if entry.NewDraft != nil {
+							switch {
+							case shared:
+								tab.Draft.Protocol = p
+							case entry.NewDraft != nil:
 								tab.Draft = entry.NewDraft()
-							} else {
+							default:
 								tab.Draft = protocol.Draft{Protocol: p}
 							}
 						},
@@ -72,22 +84,27 @@ func FormHost(w *gui.Window, ctrl *app.Controller, tab *app.Tab) gui.View {
 				},
 			})),
 			body,
-			gui.Row(layout.Flush(gui.ContainerCfg{
-				Sizing: gui.FillFit,
-				HAlign: gui.HAlignCenter,
-				Content: []gui.View{
-					gui.Button(gui.ButtonCfg{
-						ID:       "connect-play-recording-" + tab.ID,
-						Variant:  gui.ButtonGhost,
-						Label:    i18n.T("terminal.play_recording"),
-						Disabled: st.Busy || formBusy,
-						OnClick: func(ctx gui.EventCtx) {
-							ctx.Consume()
-							ctrl.ShowRecordingPicker(ctx.Window, tab.ID)
-						},
-					}),
-				},
-			})),
+			gui.ViewFunc(func(*gui.Window) gui.View {
+				if termio.IsFileProtocol(tab.Protocol) {
+					return nil
+				}
+				return gui.Row(layout.Flush(gui.ContainerCfg{
+					Sizing: gui.FillFit,
+					HAlign: gui.HAlignCenter,
+					Content: []gui.View{
+						gui.Button(gui.ButtonCfg{
+							ID:       "connect-play-recording-" + tab.ID,
+							Variant:  gui.ButtonGhost,
+							Label:    i18n.T("terminal.play_recording"),
+							Disabled: st.Busy || formBusy,
+							OnClick: func(ctx gui.EventCtx) {
+								ctx.Consume()
+								ctrl.ShowRecordingPicker(ctx.Window, tab.ID)
+							},
+						}),
+					},
+				}))
+			}),
 		},
 	}))
 
@@ -101,10 +118,20 @@ func FormHost(w *gui.Window, ctrl *app.Controller, tab *app.Tab) gui.View {
 	}))
 }
 
+func isSSHMethod(p termio.Protocol) bool {
+	return p == termio.ProtocolSSH || p == termio.ProtocolSFTP
+}
+
 func protocolLabel(p termio.Protocol) string {
 	switch p {
 	case termio.ProtocolSSH:
 		return i18n.T("session.protocol.ssh")
+	case termio.ProtocolSFTP:
+		return i18n.T("session.protocol.sftp")
+	case termio.ProtocolFTP:
+		return i18n.T("session.protocol.ftp")
+	case termio.ProtocolWebDAV:
+		return i18n.T("session.protocol.webdav")
 	case termio.ProtocolSerial:
 		return i18n.T("session.protocol.serial")
 	default:

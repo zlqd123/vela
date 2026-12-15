@@ -36,7 +36,7 @@ type Bookmark struct {
 	GroupName          string   `json:"group_name"`
 	ID                 string   `json:"id"`
 	Title              string   `json:"title"`
-	Protocol           string   `json:"protocol"` // ssh | serial (explicit required)
+	Protocol           string   `json:"protocol"` // ssh | sftp | ftp | webdav | serial (explicit required)
 	Host               string   `json:"host"`
 	Port               int      `json:"port"`
 	PrivateKey         string   `json:"private_key"`
@@ -70,13 +70,19 @@ type Bookmark struct {
 }
 
 func (b Bookmark) Endpoint() ssh.Endpoint {
+	charset := normalizeStoredCharset(b.Charset)
+	// SFTP authenticates over SSH without an interactive terminal session.
+	if b.Protocol == string(termio.ProtocolSFTP) {
+		clearTerminalOptions(&b)
+		charset = ""
+	}
 	env, _ := ParseEnvVars(b.EnvVars)
 	return ssh.Endpoint{
 		Host: b.Host, Port: b.Port, User: b.User,
 		Password: b.Password, Key: b.PrivateKey, KeyPassword: b.PrivateKeyPassword,
 		Certificate: b.Certificate, ForwardAgent: b.ForwardAgent,
 		StartupCmd: b.StartupCmd, Env: env, Term: b.Term,
-		Charset: normalizeStoredCharset(b.Charset),
+		Charset: charset,
 	}
 }
 
@@ -258,7 +264,7 @@ func fromDB(b *database.BookmarkDB, groupName string) *Bookmark {
 		Host: b.Host, Port: b.Port,
 		User: b.User, Password: b.Password, PrivateKey: b.PrivateKey,
 		PrivateKeyPassword: b.PrivateKeyPassword, ProxyJumpID: b.ProxyJumpID, Icon: b.Icon,
-		UseAgent: true, SshKeyID: b.SshKeyID, Certificate: b.Certificate, ForwardAgent: b.ForwardAgent,
+		UseAgent: !passwordFileProtocol(b.Protocol), SshKeyID: b.SshKeyID, Certificate: b.Certificate, ForwardAgent: b.ForwardAgent,
 		ProxyMode: mode, ProxyType: b.ProxyType, ProxyHost: b.ProxyHost, ProxyPort: b.ProxyPort,
 		ProxyUser: b.ProxyUser, ProxyPassword: b.ProxyPassword,
 		StartupCmd: b.StartupCmd, EnvVars: b.EnvVars, Term: b.Term,
@@ -340,7 +346,7 @@ func (s *Service) ResolveHops(target ssh.Endpoint, jumpID string) ([]ssh.Endpoin
 
 // ResolveHopsBookmark builds the hop chain from an already-decrypted bookmark.
 func (s *Service) ResolveHopsBookmark(b Bookmark) ([]ssh.Endpoint, error) {
-	if proto, ok := termio.ParseProtocol(b.Protocol); !ok || proto != termio.ProtocolSSH {
+	if proto, ok := termio.ParseProtocol(b.Protocol); !ok || (proto != termio.ProtocolSSH && proto != termio.ProtocolSFTP) {
 		return nil, usererr.Coded("bookmark.jump_not_ssh", "ProxyJump target must be an SSH bookmark")
 	}
 	ep, err := s.endpointWithKey(b)
@@ -432,7 +438,10 @@ func (s *Service) Save(b Bookmark) (string, error) {
 	if err := validateBookmarkProtocol(&b); err != nil {
 		return "", err
 	}
-	if termio.Protocol(b.Protocol) == termio.ProtocolSSH {
+	if proto := termio.Protocol(b.Protocol); proto == termio.ProtocolSSH || proto == termio.ProtocolSFTP {
+		if err := ValidateProxy(b); err != nil {
+			return "", err
+		}
 		var err error
 		b, err = s.normalizeKeySource(b)
 		if err != nil {
@@ -462,7 +471,7 @@ func validateBookmarkProtocol(b *Bookmark) error {
 	}
 	b.Protocol = string(proto)
 	switch proto {
-	case termio.ProtocolSSH:
+	case termio.ProtocolSSH, termio.ProtocolSFTP:
 		if strings.TrimSpace(b.Host) == "" {
 			return usererr.Coded("bookmark.host_required", "Host is required")
 		}
@@ -478,6 +487,8 @@ func validateBookmarkProtocol(b *Bookmark) error {
 		b.Parity = ""
 		b.StopBits = 0
 		b.FlowControl = ""
+	case termio.ProtocolFTP, termio.ProtocolWebDAV:
+		return validateFileEndpoint(b)
 	case termio.ProtocolSerial:
 		if strings.TrimSpace(b.SerialDevice) == "" {
 			return usererr.Coded("serial.device_required", "Serial device is required")
@@ -553,7 +564,7 @@ func (s *Service) update(b Bookmark, existing *database.BookmarkDB) error {
 		Host: processed.Host, Port: processed.Port,
 		User: processed.User, Password: processed.Password, PrivateKey: processed.PrivateKey,
 		PrivateKeyPassword: processed.PrivateKeyPassword, ProxyJumpID: processed.ProxyJumpID,
-		Icon: processed.Icon, UseAgent: true, SshKeyID: processed.SshKeyID, Certificate: processed.Certificate,
+		Icon: processed.Icon, UseAgent: !passwordFileProtocol(processed.Protocol), SshKeyID: processed.SshKeyID, Certificate: processed.Certificate,
 		ForwardAgent: processed.ForwardAgent,
 		ProxyMode:    normalizeProxyMode(processed.ProxyMode), ProxyType: processed.ProxyType,
 		ProxyHost: processed.ProxyHost, ProxyPort: processed.ProxyPort,
@@ -636,7 +647,7 @@ func (s *Service) insert(b Bookmark) (string, error) {
 		Host: processed.Host, Port: processed.Port,
 		User: processed.User, Password: processed.Password, PrivateKey: processed.PrivateKey,
 		PrivateKeyPassword: processed.PrivateKeyPassword, ProxyJumpID: processed.ProxyJumpID,
-		Icon: processed.Icon, UseAgent: true, SshKeyID: processed.SshKeyID, Certificate: processed.Certificate,
+		Icon: processed.Icon, UseAgent: !passwordFileProtocol(processed.Protocol), SshKeyID: processed.SshKeyID, Certificate: processed.Certificate,
 		ForwardAgent: processed.ForwardAgent,
 		ProxyMode:    normalizeProxyMode(processed.ProxyMode), ProxyType: processed.ProxyType,
 		ProxyHost: processed.ProxyHost, ProxyPort: processed.ProxyPort,
@@ -654,7 +665,18 @@ func (s *Service) insert(b Bookmark) (string, error) {
 	return id, nil
 }
 
+func clearTerminalOptions(b *Bookmark) {
+	b.StartupCmd = ""
+	b.EnvVars = ""
+	b.Term = ""
+	b.Charset = ""
+}
+
 func validateSessionOptions(b *Bookmark) error {
+	if termio.IsFileProtocol(termio.Protocol(b.Protocol)) {
+		clearTerminalOptions(b)
+		return nil
+	}
 	m, err := ParseEnvVars(b.EnvVars)
 	if err != nil {
 		return err
@@ -872,14 +894,6 @@ func (s *Service) PrepareTest(b Bookmark) (PrepareTestResult, error) {
 	ep, err := s.attachKey(ep, b.SshKeyID)
 	if err != nil {
 		return PrepareTestResult{}, err
-	}
-	ep.Certificate = b.Certificate
-	ep.ForwardAgent = b.ForwardAgent
-	ep.StartupCmd = b.StartupCmd
-	ep.Term = b.Term
-	ep.Charset = normalizeStoredCharset(b.Charset)
-	if env, err := ParseEnvVars(b.EnvVars); err == nil {
-		ep.Env = env
 	}
 	return PrepareTestResult{Endpoint: ep, JumpID: jumpID, ProxyPassword: proxyPass}, nil
 }

@@ -15,12 +15,13 @@ import (
 	"github.com/ilaziness/vela/ui/protocol"
 )
 
-// Connector dials SSH via the existing engine.
+// Connector dials SSH or SFTP via the shared SSH engine.
 type Connector struct {
 	mgr         *ssh.Manager
 	hub         *termio.Hub
 	logger      *zap.Logger
 	globalProxy func() ssh.GlobalProxy
+	mode        termio.Protocol
 }
 
 // NewConnector wires mgr and hub.
@@ -31,11 +32,23 @@ func NewConnector(mgr *ssh.Manager, hub *termio.Hub, logger *zap.Logger, globalP
 	if globalProxy == nil {
 		globalProxy = func() ssh.GlobalProxy { return ssh.GlobalProxy{} }
 	}
-	return &Connector{mgr: mgr, hub: hub, logger: logger, globalProxy: globalProxy}
+	return &Connector{mgr: mgr, hub: hub, logger: logger, globalProxy: globalProxy, mode: termio.ProtocolSSH}
+}
+
+// NewSFTPConnector authenticates through SSH without starting a terminal.
+func NewSFTPConnector(mgr *ssh.Manager, hub *termio.Hub, logger *zap.Logger, globalProxy func() ssh.GlobalProxy) *Connector {
+	c := NewConnector(mgr, hub, logger, globalProxy)
+	c.mode = termio.ProtocolSFTP
+	return c
 }
 
 // Protocol implements protocol.Connector.
-func (c *Connector) Protocol() termio.Protocol { return termio.ProtocolSSH }
+func (c *Connector) Protocol() termio.Protocol {
+	if c.mode == termio.ProtocolSFTP {
+		return termio.ProtocolSFTP
+	}
+	return termio.ProtocolSSH
+}
 
 // Connect dials and registers the session on the hub.
 func (c *Connector) Connect(_ context.Context, draft protocol.Draft) (termio.Session, error) {
@@ -56,7 +69,11 @@ func (c *Connector) Connect(_ context.Context, draft protocol.Draft) (termio.Ses
 		_ = c.mgr.CloseSession(id)
 		return nil, ssh.MapUserError(err)
 	}
-	hs := ssh.AsTermio(sess)
+	var hs termio.Session = ssh.AsTermio(sess)
+	if c.Protocol() == termio.ProtocolSFTP {
+		hs = ssh.AsSFTP(sess)
+	}
+	c.logger.Debug("connection authenticated", zap.String("protocol", string(c.Protocol())), zap.String("sessionID", id))
 	c.hub.Register(hs)
 	return hs, nil
 }
@@ -71,7 +88,13 @@ func (c *Connector) Test(_ context.Context, draft protocol.Draft) error {
 	if err != nil {
 		return ssh.MapUserError(err)
 	}
-	return ssh.MapUserError(c.mgr.TestConnect([]ssh.Endpoint{ep}, proxy, ""))
+	if c.Protocol() != termio.ProtocolSFTP {
+		return ssh.MapUserError(c.mgr.TestConnect([]ssh.Endpoint{ep}, proxy, ""))
+	}
+
+	// Verify the subsystem on a temporary connection; SSH authentication
+	// alone can succeed when the server disables SFTP.
+	return ssh.MapUserError(c.mgr.TestSFTP([]ssh.Endpoint{ep}, proxy, ""))
 }
 
 func endpointFromDraft(draft protocol.Draft) (ssh.Endpoint, error) {
@@ -129,15 +152,25 @@ func payloadFrom(v any) (Payload, bool) {
 
 // Entry builds the registry entry for SSH.
 func Entry(mgr *ssh.Manager, hub *termio.Hub, logger *zap.Logger, globalProxy func() ssh.GlobalProxy) protocol.Entry {
+	return connectionEntry(NewConnector(mgr, hub, logger, globalProxy), "session.protocol.ssh")
+}
+
+// SFTPEntry reuses the SSH credentials form for file-only connections.
+func SFTPEntry(mgr *ssh.Manager, hub *termio.Hub, logger *zap.Logger, globalProxy func() ssh.GlobalProxy) protocol.Entry {
+	return connectionEntry(NewSFTPConnector(mgr, hub, logger, globalProxy), "session.protocol.sftp")
+}
+
+func connectionEntry(c *Connector, labelKey string) protocol.Entry {
+	mode := c.Protocol()
 	return protocol.Entry{
-		Protocol: termio.ProtocolSSH,
-		Label:    i18n.T("session.protocol.ssh"),
+		Protocol: mode,
+		Label:    i18n.T(labelKey),
 		Enabled:  true,
-		Connect:  NewConnector(mgr, hub, logger, globalProxy),
+		Connect:  c,
 		Form:     Form,
 		NewDraft: func() protocol.Draft {
 			p := DefaultPayload()
-			return protocol.Draft{Protocol: termio.ProtocolSSH, Payload: &p}
+			return protocol.Draft{Protocol: mode, Payload: &p}
 		},
 	}
 }

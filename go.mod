@@ -8,6 +8,7 @@ require (
 	github.com/go-gui-org/go-gui v0.101.0
 	github.com/go-gui-org/go-term v0.21.0
 	github.com/google/dotprompt/go v0.0.0-20261118215426-97751971e864
+	github.com/jlaffaye/ftp v0.2.4
 	github.com/lestrrat-go/file-rotatelogs v2.4.0+incompatible
 	github.com/mark3labs/mcp-go v1.7.0
 	github.com/minio/minio-go/v7 v7.4.1

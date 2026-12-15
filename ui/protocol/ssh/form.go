@@ -7,11 +7,12 @@ import (
 
 	"github.com/ilaziness/vela/internal/bookmark"
 	"github.com/ilaziness/vela/internal/i18n"
+	"github.com/ilaziness/vela/internal/termio"
 	"github.com/ilaziness/vela/ui/layout"
 	"github.com/ilaziness/vela/ui/protocol"
 )
 
-// Form renders the basic SSH fields into draft.Payload (*Payload).
+// Form renders shared SSH/SFTP credentials into draft.Payload (*Payload).
 // Key/cert/jump live in bookmarks later — not on this quick form.
 // Layout chrome (centering / protocol switch) lives in session.FormHost.
 func Form(bus protocol.Bus, draft *protocol.Draft) gui.View {
@@ -72,8 +73,12 @@ func Form(bus protocol.Bus, draft *protocol.Draft) gui.View {
 						Disabled: busy,
 						OnClick: func(ctx gui.EventCtx) {
 							ctx.Consume()
+							mode := draft.Protocol
+							if mode != termio.ProtocolSFTP {
+								mode = termio.ProtocolSSH
+							}
 							bus.SaveBookmark(bookmark.Bookmark{
-								Protocol: "ssh", Host: p.Host, Port: p.Port, User: p.User,
+								Protocol: string(mode), Host: p.Host, Port: p.Port, User: p.User,
 								Password: p.Password, PrivateKey: p.KeyPath,
 								PrivateKeyPassword: p.KeyPassword, Certificate: p.CertPath,
 							})

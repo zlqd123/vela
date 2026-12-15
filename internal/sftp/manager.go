@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"io"
+	"io/fs"
 	"os"
 	"path"
 	"path/filepath"
@@ -15,6 +16,7 @@ import (
 	"go.uber.org/zap"
 
 	"github.com/ilaziness/vela/internal/applog"
+	"github.com/ilaziness/vela/internal/remotefs"
 	"github.com/ilaziness/vela/internal/ssh"
 	"github.com/ilaziness/vela/internal/transfer"
 	"github.com/ilaziness/vela/internal/usererr"
@@ -72,6 +74,7 @@ type Manager struct {
 	onQueued  func(sessionID string, count int)
 	clients   sync.Map
 	owners    sync.Map // sessionID -> ownerKey
+	fileOnly  sync.Map // sessionID -> true; remote exec is forbidden
 	// execFn runs remote shell commands (ssh.Manager.Exec); injectable
 	// for tests. execCancels tracks in-flight remote ops per session.
 	execFn      execFunc
@@ -105,12 +108,50 @@ func joinRemotePath(elem ...string) string {
 	return path.Join(elem...)
 }
 
-func (sft *Manager) getSftpClient(sessionID string) (*sftp.Client, error) {
-	connVal, ok := sft.clients.Load(sessionID)
-	if !ok {
-		return nil, usererr.Coded("sftp.session_not_found", "SSH session %s was not found", sessionID)
+func (sft *Manager) getSftpClient(sessionID string) (remotefs.Client, error) {
+	for {
+		connVal, ok := sft.clients.Load(sessionID)
+		if !ok {
+			return nil, usererr.Coded("sftp.session_not_found", "File session %s was not found", sessionID)
+		}
+		if client, ok := connVal.(remotefs.Client); ok {
+			return client, nil
+		}
+		// Normalize legacy SFTP fixtures once to retain clipboard ticket identity.
+		client, ok := connVal.(*sftp.Client)
+		if !ok || client == nil {
+			return nil, errors.New("invalid remote file client")
+		}
+		adapted := remotefs.WrapSFTP(client)
+		if sft.clients.CompareAndSwap(sessionID, client, adapted) {
+			return adapted, nil
+		}
 	}
-	return connVal.(*sftp.Client), nil
+}
+
+// AttachRemote takes ownership of an already-connected file client without SSH.
+func (sft *Manager) AttachRemote(sessionID, ownerKey string, client remotefs.Client) error {
+	if sessionID == "" || client == nil {
+		return errors.New("remote file session and client are required")
+	}
+	if _, loaded := sft.clients.LoadOrStore(sessionID, client); loaded {
+		return errors.New("remote file session is already attached")
+	}
+	sft.fileOnly.Store(sessionID, true)
+	if ownerKey != "" {
+		sft.owners.Store(sessionID, ownerKey)
+	}
+	sft.logger.Debug("Remote file client attached", zap.String("sessionID", sessionID))
+	return nil
+}
+
+// Capabilities reports optional metadata operations for an active file session.
+func (sft *Manager) Capabilities(sessionID string) remotefs.Capabilities {
+	client, err := sft.getSftpClient(sessionID)
+	if err != nil {
+		return remotefs.Capabilities{}
+	}
+	return remotefs.Features(client)
 }
 
 func (sft *Manager) ownerKey(sessionID string) string {
@@ -124,11 +165,27 @@ func (sft *Manager) ownerKey(sessionID string) string {
 
 // Connect opens an SFTP client and binds ownerKey for transfer queue ownership.
 func (sft *Manager) Connect(sessionID, ownerKey string) error {
+	return sft.connect(sessionID, ownerKey, false)
+}
+
+// ConnectFilesOnly opens only the SFTP subsystem on the existing SSH transport.
+// This session cannot run remote commands, even if its SSH client is shared.
+func (sft *Manager) ConnectFilesOnly(sessionID, ownerKey string) error {
+	return sft.connect(sessionID, ownerKey, true)
+}
+
+func (sft *Manager) connect(sessionID, ownerKey string, filesOnly bool) error {
 	if ownerKey != "" {
 		sft.owners.Store(sessionID, ownerKey)
 	}
+	if filesOnly {
+		sft.fileOnly.Store(sessionID, true)
+	}
 	if _, err := sft.getSftpClient(sessionID); err == nil {
 		return nil
+	}
+	if sft.ssh == nil {
+		return usererr.Coded("sftp.session_not_found", "SSH session %s was not found", sessionID)
 	}
 	sshClient, err := sft.ssh.GetClient(sessionID)
 	if err != nil {
@@ -143,8 +200,23 @@ func (sft *Manager) Connect(sessionID, ownerKey string) error {
 	if err != nil {
 		return err
 	}
-	sft.clients.Store(sessionID, ftpClient)
+	sft.clients.Store(sessionID, remotefs.WrapSFTP(ftpClient))
 	return nil
+}
+
+// Wait blocks until this SFTP subsystem closes. Other SFTP requests may run
+// concurrently; closing the subsystem does not close a shared SSH transport.
+func (sft *Manager) Wait(sessionID string) error {
+	client, err := sft.getSftpClient(sessionID)
+	if err != nil {
+		return err
+	}
+	return client.Wait()
+}
+
+func (sft *Manager) isFilesOnly(sessionID string) bool {
+	_, ok := sft.fileOnly.Load(sessionID)
+	return ok
 }
 
 func (sft *Manager) ListFiles(sessionID string, path string, showHidden bool) ([]FileInfo, error) {
@@ -247,7 +319,7 @@ func (sft *Manager) uploadFile(sessionID string, localPathFile, remoteDir string
 	defer localFile.Close()
 
 	_, err = ftpClient.Stat(remoteDir)
-	if err != nil && os.IsNotExist(err) {
+	if err != nil && errors.Is(err, fs.ErrNotExist) {
 		if err = ftpClient.MkdirAll(remoteDir); err != nil {
 			return err
 		}
@@ -272,11 +344,10 @@ func (sft *Manager) uploadFile(sessionID string, localPathFile, remoteDir string
 	if err != nil {
 		return err
 	}
-	defer remoteFile.Close()
-
 	progressReader := &transfer.Reader{Reader: localFile, Tracker: tracker}
-	_, err = io.Copy(remoteFile, progressReader)
-	return err
+	_, copyErr := io.Copy(remoteFile, progressReader)
+	// FTP STOR and WebDAV PUT may report the final server response at Close.
+	return errors.Join(copyErr, remoteFile.Close())
 }
 
 const posixRenameExt = "posix-rename@openssh.com"
@@ -301,7 +372,7 @@ type stagingReplacer interface {
 
 // uploadFileReplace writes a sibling temp file, then replaces the original.
 // It does not truncate the original first (edit-safe staging path).
-func (sft *Manager) uploadFileReplace(client *sftp.Client, local *os.File, remoteFinal string, tracker *transfer.Tracker) error {
+func (sft *Manager) uploadFileReplace(client remotefs.Client, local *os.File, remoteFinal string, tracker *transfer.Tracker) error {
 	if tracker == nil {
 		return errors.New(ErrTrackerRequired)
 	}
@@ -363,7 +434,7 @@ func (sft *Manager) replaceStagedFile(client stagingReplacer, staging, remoteFin
 			return rmErr
 		}
 		removed = true
-	} else if !os.IsNotExist(statErr) {
+	} else if !errors.Is(statErr, fs.ErrNotExist) {
 		sft.removeStaging(client, staging)
 		return statErr
 	}
@@ -399,7 +470,7 @@ func sftpOpUnsupported(err error) bool {
 }
 
 func (sft *Manager) removeStaging(client stagingReplacer, staging string) {
-	if err := client.Remove(staging); err != nil && !os.IsNotExist(err) {
+	if err := client.Remove(staging); err != nil && !errors.Is(err, fs.ErrNotExist) {
 		sft.logger.Warn("delete remote edit temp failed", zap.String("path", staging), zap.Error(err))
 	}
 }
@@ -468,14 +539,12 @@ func (sft *Manager) downloadFile(sessionID string, localPathFile, remotePathFile
 	if err != nil {
 		return err
 	}
-	defer remoteFile.Close()
 	localFile, err := os.OpenFile(localPathFile, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0644)
 	if err != nil {
-		return err
+		return errors.Join(err, remoteFile.Close())
 	}
-	defer localFile.Close()
-	_, err = io.Copy(&transfer.Writer{Writer: localFile, Tracker: tracker}, remoteFile)
-	return err
+	_, copyErr := io.Copy(&transfer.Writer{Writer: localFile, Tracker: tracker}, remoteFile)
+	return errors.Join(copyErr, localFile.Close(), remoteFile.Close())
 }
 
 func (sft *Manager) DownloadFile(sessionID, localPathFile, remotePathFile string) error {
@@ -579,7 +648,7 @@ func (sft *Manager) UploadConflicts(sessionID, remoteDir string, localPaths []st
 		dest := joinRemotePath(remoteDir, name)
 		if _, statErr := ftpClient.Stat(dest); statErr == nil {
 			conflicts = append(conflicts, name)
-		} else if !os.IsNotExist(statErr) {
+		} else if !errors.Is(statErr, fs.ErrNotExist) {
 			return nil, statErr
 		}
 	}
@@ -683,10 +752,10 @@ func (sft *Manager) uploadDirectory(sessionID string, localPath, remotePath stri
 	return sft.processDirectoryEntries(sessionID, localPath, remoteDir, tracker)
 }
 
-func (sft *Manager) ensureRemoteDirExists(ftpClient *sftp.Client, remoteDir string) error {
+func (sft *Manager) ensureRemoteDirExists(ftpClient remotefs.Client, remoteDir string) error {
 	st, err := ftpClient.Stat(remoteDir)
 	if err != nil {
-		if os.IsNotExist(err) {
+		if errors.Is(err, fs.ErrNotExist) {
 			return ftpClient.MkdirAll(remoteDir)
 		}
 		return err
@@ -936,6 +1005,9 @@ func (sft *Manager) Chmod(sessionID, path string, modeBits uint32) error {
 	if err != nil {
 		return err
 	}
+	if !remotefs.Features(ftpClient).Permissions {
+		return remotefs.ErrUnsupported
+	}
 	return ftpClient.Chmod(path, unixToFileMode(modeBits))
 }
 
@@ -943,6 +1015,9 @@ func (sft *Manager) Chown(sessionID, path string, uid, gid int) error {
 	ftpClient, err := sft.getSftpClient(sessionID)
 	if err != nil {
 		return err
+	}
+	if !remotefs.Features(ftpClient).Ownership {
+		return remotefs.ErrUnsupported
 	}
 	return ftpClient.Chown(path, uid, gid)
 }
@@ -972,10 +1047,18 @@ func (sft *Manager) CloseSession(sessionID string) {
 	sft.interruptSession(sessionID)
 	sft.owners.Delete(sessionID)
 	if val, ok := sft.clients.LoadAndDelete(sessionID); ok {
-		if err := val.(*sftp.Client).Close(); err != nil {
-			sft.logger.Warn("Error closing SFTP connection:", zap.Error(err))
+		if err := closeRemoteClient(val); err != nil {
+			sft.logger.Warn("Error closing remote file connection", zap.Error(err))
 		}
 	}
+	sft.fileOnly.Delete(sessionID)
+}
+
+func closeRemoteClient(value any) error {
+	if client, ok := value.(io.Closer); ok {
+		return client.Close()
+	}
+	return errors.New("invalid remote file client")
 }
 
 func (sft *Manager) interruptSession(sessionID string) {
@@ -1002,13 +1085,14 @@ func (sft *Manager) CloseAll() {
 		}
 	}
 	sft.clients.Range(func(key, value any) bool {
-		if err := value.(*sftp.Client).Close(); err != nil {
-			sft.logger.Warn("Error closing SFTP connection:", zap.Error(err))
+		if err := closeRemoteClient(value); err != nil {
+			sft.logger.Warn("Error closing remote file connection", zap.Error(err))
 		}
 		sft.clients.Delete(key)
 		sft.owners.Delete(key)
 		return true
 	})
+	sft.fileOnly.Clear()
 }
 
 func (sft *Manager) CreateFile(sessionID string, path string) error {
@@ -1020,8 +1104,11 @@ func (sft *Manager) CreateFile(sessionID string, path string) error {
 	if _, err := ftpClient.Stat(path); err == nil {
 		return usererr.Coded("sftp.file_exists", "File already exists")
 	}
-	_, err = ftpClient.Create(path)
-	return err
+	file, err := ftpClient.Create(path)
+	if err != nil {
+		return err
+	}
+	return file.Close()
 }
 
 func (sft *Manager) CreateDirectory(sessionID string, path string) error {

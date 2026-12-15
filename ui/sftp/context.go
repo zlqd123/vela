@@ -8,7 +8,9 @@ import (
 	"github.com/go-gui-org/go-gui/gui"
 
 	"github.com/ilaziness/vela/internal/i18n"
+	"github.com/ilaziness/vela/internal/remotefs"
 	"github.com/ilaziness/vela/internal/sftp"
+	"github.com/ilaziness/vela/internal/termio"
 	"github.com/ilaziness/vela/ui/app"
 )
 
@@ -106,14 +108,20 @@ func remoteItemMenu(ctrl *app.Controller, tab *app.Tab, s *app.SFTPState, e sftp
 	if ctrl.SFTPCanPaste(s) {
 		items = append(items, remotePasteItem(ctrl, sessID))
 	}
+	// Archives require remote command execution; basic file operations
+	// below continue to use the file protocol when no shell is available.
+	if !termio.IsFileProtocol(tab.Protocol) && (ctrl == nil || ctrl.SFTPRemoteExecAllowed(sessID)) {
+		items = append(items,
+			gui.MenuSeparator(),
+			gui.MenuItemCfg{ID: "compress", Text: i18n.T("sftp.compress"), Action: func(_ *gui.MenuItemCfg, ctx gui.EventCtx) {
+				ctrl.SFTPCompressRemote(ctx.Window, sessID, entryNames(targetPaths()))
+			}},
+			gui.MenuItemCfg{ID: "decompress", Text: i18n.T("sftp.decompress"), Action: func(_ *gui.MenuItemCfg, ctx gui.EventCtx) {
+				ctrl.SFTPDecompressRemote(ctx.Window, sessID, targetPaths())
+			}},
+		)
+	}
 	items = append(items,
-		gui.MenuSeparator(),
-		gui.MenuItemCfg{ID: "compress", Text: i18n.T("sftp.compress"), Action: func(_ *gui.MenuItemCfg, ctx gui.EventCtx) {
-			ctrl.SFTPCompressRemote(ctx.Window, sessID, entryNames(targetPaths()))
-		}},
-		gui.MenuItemCfg{ID: "decompress", Text: i18n.T("sftp.decompress"), Action: func(_ *gui.MenuItemCfg, ctx gui.EventCtx) {
-			ctrl.SFTPDecompressRemote(ctx.Window, sessID, targetPaths())
-		}},
 		gui.MenuSeparator(),
 		gui.MenuItemCfg{ID: "download", Text: i18n.T("sftp.download"), Action: func(_ *gui.MenuItemCfg, ctx gui.EventCtx) {
 			// The row menu asks for a target folder; the transfer column
@@ -129,13 +137,18 @@ func remoteItemMenu(ctrl *app.Controller, tab *app.Tab, s *app.SFTPState, e sftp
 		gui.MenuItemCfg{ID: "rename", Text: i18n.T("common.rename"), Action: func(_ *gui.MenuItemCfg, ctx gui.EventCtx) {
 			ctrl.SFTPRenameRemote(ctx.Window, sessID, path)
 		}},
-		gui.MenuItemCfg{ID: "chmod", Text: i18n.T("sftp.chmod"), Action: func(_ *gui.MenuItemCfg, ctx gui.EventCtx) {
-			ctrl.SFTPChmodRemote(ctx.Window, sessID, path)
-		}},
-		gui.MenuItemCfg{ID: "chown", Text: i18n.T("sftp.chown"), Action: func(_ *gui.MenuItemCfg, ctx gui.EventCtx) {
-			ctrl.SFTPChownRemote(ctx.Window, sessID, path)
-		}},
 	)
+	caps := remoteCapabilities(ctrl, tab)
+	if caps.Permissions {
+		items = append(items, gui.MenuItemCfg{ID: "chmod", Text: i18n.T("sftp.chmod"), Action: func(_ *gui.MenuItemCfg, ctx gui.EventCtx) {
+			ctrl.SFTPChmodRemote(ctx.Window, sessID, path)
+		}})
+	}
+	if caps.Ownership {
+		items = append(items, gui.MenuItemCfg{ID: "chown", Text: i18n.T("sftp.chown"), Action: func(_ *gui.MenuItemCfg, ctx gui.EventCtx) {
+			ctrl.SFTPChownRemote(ctx.Window, sessID, path)
+		}})
+	}
 	items = append(items, gui.MenuSeparator(),
 		remoteDeselectItem(s),
 		remoteRefreshItem(ctrl, sessID),
@@ -167,6 +180,16 @@ func remoteItemMenu(ctrl *app.Controller, tab *app.Tab, s *app.SFTPState, e sftp
 			}
 		},
 	}
+}
+
+// remoteCapabilities follows the connected client's abilities; disconnected
+// SFTP previews retain their existing permission controls.
+func remoteCapabilities(ctrl *app.Controller, tab *app.Tab) remotefs.Capabilities {
+	if ctrl != nil && ctrl.SFTPManager() != nil {
+		return ctrl.SFTPManager().Capabilities(tab.SessID)
+	}
+	legacy := tab.Protocol == "" || tab.Protocol == termio.ProtocolSSH || tab.Protocol == termio.ProtocolSFTP
+	return remotefs.Capabilities{Permissions: legacy, Ownership: legacy, Symlinks: legacy}
 }
 
 // entryNames reduces full remote paths to basenames for archive members.

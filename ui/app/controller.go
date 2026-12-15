@@ -31,6 +31,7 @@ import (
 	"github.com/ilaziness/vela/ui/errtext"
 	"github.com/ilaziness/vela/ui/fonts"
 	"github.com/ilaziness/vela/ui/protocol"
+	filesui "github.com/ilaziness/vela/ui/protocol/files"
 	sshui "github.com/ilaziness/vela/ui/protocol/ssh"
 )
 
@@ -411,12 +412,16 @@ func (c *Controller) runConnect(draft protocol.Draft, testOnly bool) {
 
 	go func() {
 		sess, err := entry.Connect.Connect(context.Background(), draft)
+		if err == nil {
+			err = c.prepareFileSession(sess, c.sftpOwnerKey(req))
+			if err != nil {
+				c.discardDialSession(sess)
+				sess = nil
+			}
+		}
 		w.QueueCommand(func(w *gui.Window) {
 			if !c.dialMatches(key, gen) {
-				if sess != nil {
-					_ = sess.Close()
-					c.hub.Unregister(sess.ID())
-				}
+				c.discardDialSession(sess)
 				return
 			}
 			if err != nil {
@@ -428,8 +433,7 @@ func (c *Controller) runConnect(draft protocol.Draft, testOnly bool) {
 			if err := c.attachSession(w, st, sess, target, req); err != nil {
 				c.dialFailed(w, target, err, req)
 				c.toastDialErr(w, target, err)
-				_ = sess.Close()
-				c.hub.Unregister(sess.ID())
+				c.discardDialSession(sess)
 				return
 			}
 			w.Toast(gui.ToastCfg{
@@ -460,6 +464,9 @@ func (c *Controller) termRuntime() (config.TerminalConfig, term.NamedTheme) {
 // pane slot captured when the dial started; req is how the pane can
 // dial again after a drop.
 func (c *Controller) attachSession(w *gui.Window, st *State, sess termio.Session, target paneRef, req reconnectReq) error {
+	if termio.IsFileProtocol(sess.Protocol()) {
+		return c.attachFileSession(w, st, sess, target, req)
+	}
 	tab, idx, err := c.resolvePaneTarget(st, target)
 	if err != nil {
 		return err
@@ -857,6 +864,22 @@ func (c *Controller) NewSSHDraft() protocol.Draft {
 func (c *Controller) sftpOwnerKey(req reconnectReq) string {
 	if req.bookmarkID != "" {
 		return req.bookmarkID
+	}
+	// Protocol and URL path keep FTP/WebDAV queues separate from SSH.
+	var file filesui.Payload
+	switch v := req.draft.Payload.(type) {
+	case filesui.Payload:
+		file = v
+	case *filesui.Payload:
+		if v != nil {
+			file = *v
+		}
+	}
+	if req.draft.Protocol == termio.ProtocolFTP || req.draft.Protocol == termio.ProtocolWebDAV {
+		if file.Host == "" {
+			return ""
+		}
+		return fmt.Sprintf("%s:%s@%s:%d", req.draft.Protocol, file.User, file.Host, file.Port)
 	}
 	var p sshui.Payload
 	switch v := req.draft.Payload.(type) {

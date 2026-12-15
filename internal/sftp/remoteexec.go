@@ -4,12 +4,12 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"os"
+	"io/fs"
 	"path"
 	"strings"
 	"time"
 
-	"github.com/pkg/sftp"
+	"github.com/ilaziness/vela/internal/remotefs"
 
 	"github.com/ilaziness/vela/internal/usererr"
 )
@@ -64,9 +64,20 @@ func shCmd(inner string) string {
 // The context is cancellable via CancelRemoteOp; cancel surfaces as
 // context.Canceled. Non-zero exits merge stderr/stdout into the error.
 func (sft *Manager) execRemote(sessionID, command string) (string, error) {
+	if sft.isFilesOnly(sessionID) {
+		return "", usererr.Coded("sftp.exec_unavailable", "Remote command execution is unavailable in SFTP-only sessions")
+	}
 	if sft.execFn == nil {
 		return "", usererr.Coded("sftp.exec_unavailable", "Remote command execution is unavailable")
 	}
+	return sft.runRemoteOp(sessionID, func(ctx context.Context) (string, error) {
+		return sft.execFn(ctx, sessionID, command, 0, remoteExecMaxOut)
+	})
+}
+
+// runRemoteOp shares cancellation and per-session exclusion between remote
+// commands and protocol-only copy/move operations.
+func (sft *Manager) runRemoteOp(sessionID string, run func(context.Context) (string, error)) (string, error) {
 	ctx, cancel := context.WithCancel(context.Background())
 	if _, loaded := sft.execCancels.LoadOrStore(sessionID, cancel); loaded {
 		cancel()
@@ -76,7 +87,7 @@ func (sft *Manager) execRemote(sessionID, command string) (string, error) {
 		sft.execCancels.Delete(sessionID)
 		cancel()
 	}()
-	out, err := sft.execFn(ctx, sessionID, command, 0, remoteExecMaxOut)
+	out, err := run(ctx)
 	if err == nil {
 		return out, nil
 	}
@@ -93,7 +104,7 @@ func (sft *Manager) execRemote(sessionID, command string) (string, error) {
 	return out, errors.New(detail + "\n" + err.Error())
 }
 
-// CancelRemoteOp cancels the in-flight remote exec for sessionID, if any.
+// CancelRemoteOp cancels an in-flight remote command or SFTP paste, if any.
 func (sft *Manager) CancelRemoteOp(sessionID string) {
 	if v, ok := sft.execCancels.Load(sessionID); ok {
 		v.(context.CancelFunc)()
@@ -119,8 +130,12 @@ func (sft *Manager) RemotePasteConflicts(sessionID, destDir string, srcPaths []s
 	if err != nil {
 		return nil, err
 	}
-	if err := validateRemotePaste(ftpClient, srcPaths, destDir); err != nil {
+	if err := validateRemotePaste(ftpClient, srcPaths, destDir, sft.isFilesOnly(sessionID)); err != nil {
 		return nil, err
+	}
+	stat := ftpClient.Stat
+	if sft.isFilesOnly(sessionID) {
+		stat = ftpClient.Lstat
 	}
 	conflicts := make([]string, 0)
 	seen := make(map[string]struct{}, len(srcPaths))
@@ -134,9 +149,9 @@ func (sft *Manager) RemotePasteConflicts(sessionID, destDir string, srcPaths []s
 		}
 		seen[name] = struct{}{}
 		dest := joinRemotePath(destDir, name)
-		if _, statErr := ftpClient.Stat(dest); statErr == nil {
+		if _, statErr := stat(dest); statErr == nil {
 			conflicts = append(conflicts, name)
-		} else if !os.IsNotExist(statErr) {
+		} else if !errors.Is(statErr, fs.ErrNotExist) {
 			return nil, statErr
 		}
 	}
@@ -162,7 +177,7 @@ func checkPasteGuard(srcPaths []string, destDir string) error {
 }
 
 // srcIsDir reports whether remote path is a directory.
-func srcIsDir(ftpClient *sftp.Client, remotePath string) (bool, error) {
+func srcIsDir(ftpClient remotefs.Client, remotePath string) (bool, error) {
 	st, err := ftpClient.Stat(remotePath)
 	if err != nil {
 		return false, err
@@ -173,10 +188,10 @@ func srcIsDir(ftpClient *sftp.Client, remotePath string) (bool, error) {
 // resolveCopyDest fixes type conflicts before cp: a file landing on an
 // existing directory (or vice versa) would be misplaced by cp, so the
 // destination is removed first. Directory→directory merges as usual.
-func (sft *Manager) resolveCopyDest(ftpClient *sftp.Client, destPath string, srcDir bool) error {
+func (sft *Manager) resolveCopyDest(ftpClient remotefs.Client, destPath string, srcDir bool) error {
 	st, err := ftpClient.Stat(destPath)
 	if err != nil {
-		if os.IsNotExist(err) {
+		if errors.Is(err, fs.ErrNotExist) {
 			return nil
 		}
 		return err
@@ -190,9 +205,9 @@ func (sft *Manager) resolveCopyDest(ftpClient *sftp.Client, destPath string, src
 // resolveMoveDest removes any existing destination before mv: mv cannot
 // overwrite a non-empty directory and would drop a file inside an
 // existing same-named directory. Only called after overwrite confirm.
-func (sft *Manager) resolveMoveDest(ftpClient *sftp.Client, destPath string) error {
+func (sft *Manager) resolveMoveDest(ftpClient remotefs.Client, destPath string) error {
 	if _, err := ftpClient.Stat(destPath); err != nil {
-		if os.IsNotExist(err) {
+		if errors.Is(err, fs.ErrNotExist) {
 			return nil
 		}
 		return err
@@ -230,7 +245,10 @@ func (sft *Manager) CopyRemotePaths(sessionID string, srcPaths []string, destDir
 	if err != nil {
 		return err
 	}
-	if err := validateRemotePaste(ftpClient, srcPaths, destDir); err != nil {
+	if sft.isFilesOnly(sessionID) {
+		return sft.pasteRemoteSFTP(sessionID, ftpClient, srcPaths, destDir, false)
+	}
+	if err := validateRemotePaste(ftpClient, srcPaths, destDir, false); err != nil {
 		return err
 	}
 	for _, src := range srcPaths {
@@ -260,7 +278,10 @@ func (sft *Manager) MoveRemotePaths(sessionID string, srcPaths []string, destDir
 	if err != nil {
 		return err
 	}
-	if err := validateRemotePaste(ftpClient, srcPaths, destDir); err != nil {
+	if sft.isFilesOnly(sessionID) {
+		return sft.pasteRemoteSFTP(sessionID, ftpClient, srcPaths, destDir, true)
+	}
+	if err := validateRemotePaste(ftpClient, srcPaths, destDir, false); err != nil {
 		return err
 	}
 	for _, src := range srcPaths {
@@ -312,7 +333,7 @@ func (sft *Manager) uniqueArchiveName(sessionID, dir, base, format string) (stri
 			name = fmt.Sprintf("%s-%d.%s", base, i, format)
 		}
 		if _, err := ftpClient.Stat(joinRemotePath(dir, name)); err != nil {
-			if os.IsNotExist(err) {
+			if errors.Is(err, fs.ErrNotExist) {
 				return name, nil
 			}
 			return "", err

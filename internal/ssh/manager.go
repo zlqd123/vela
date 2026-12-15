@@ -93,6 +93,9 @@ type Session struct {
 	ID             string
 	ClientKey      string
 	client         *cryptossh.Client
+	transport      *hopClient
+	sftpOnce       sync.Once
+	sftpDone       chan struct{}
 	session        *cryptossh.Session
 	isClosed       bool
 	closeMu        sync.Mutex
@@ -129,6 +132,8 @@ type hopClient struct {
 	forwardMu      sync.Mutex
 	agentForwarded bool
 	agentClosers   []io.Closer
+	waitOnce       sync.Once
+	waitDone       chan struct{}
 }
 
 func (h *hopClient) Close() {
@@ -376,21 +381,25 @@ func (m *Manager) Connect(hops []Endpoint, proxy ProxyConfig) (string, error) {
 	defer lock.Unlock()
 
 	var client *cryptossh.Client
+	var transport *hopClient
 	if v, ok := m.clients.Load(clientKey); ok {
 		m.logger.Debug("Using existing SSH client", zap.String("clientKey", clientKey))
-		client = v.(*hopClient).target
+		transport = v.(*hopClient)
+		client = transport.target
 	} else {
 		hc, err := m.dialHops(hops, m.dialTimeout(), proxy, "")
 		if err != nil {
 			return "", err
 		}
 		m.clients.Store(clientKey, hc)
+		transport = hc
 		client = hc.target
 		m.startKeepAlive(clientKey, client)
 		m.logger.Debug("ssh connect ok and stored in cache", zap.String("clientKey", clientKey))
 	}
 
 	sess := newSession(m, clientKey, client, target)
+	sess.transport = transport
 	m.sessions.Store(sess.ID, sess)
 	return sess.ID, nil
 }

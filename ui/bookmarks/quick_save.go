@@ -14,6 +14,13 @@ func reviewDraft(w *gui.Window, b bookmark.Bookmark) {
 	confirmIfDirty(w, func() {
 		st := gui.State[State](w)
 		b.ID = ""
+		if passwordFileProtocol(b.Protocol) {
+			clearSerialFields(&b)
+			clearFileSSHOptions(&b)
+			if b.Port == 0 {
+				b.Port = defaultFilePort(b.Protocol, b.Host)
+			}
+		}
 		if b.GroupName == "" {
 			b.GroupName = currentGroupName(st)
 		}

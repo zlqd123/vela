@@ -374,8 +374,15 @@ func (t *Tab) SyncActive() {
 		t.ActivePane = 0
 	}
 	p := t.Panes[t.ActivePane]
+	previousProtocol := t.Protocol
 	t.SessID = p.SessID
 	t.Protocol = p.Protocol
+	if termio.IsFileProtocol(p.Protocol) {
+		t.SFTPOpen = p.SessID != ""
+		t.PerfOpen, t.TunnelOpen, t.CommandsOpen = false, false, false
+	} else if termio.IsFileProtocol(previousProtocol) {
+		t.SFTPOpen = false
+	}
 	t.BookmarkID = p.BookmarkID
 	t.OwnerKey = p.OwnerKey
 	t.ConnErr = p.ConnErr
