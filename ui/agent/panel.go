@@ -8,13 +8,17 @@ import (
 	"fmt"
 	"strings"
 	"time"
+	"unicode"
 
 	"github.com/go-gui-org/go-gui/gui"
 	"github.com/go-gui-org/go-gui/gui/highlight"
 
+	"github.com/ilaziness/vela/internal/ai"
+	"github.com/ilaziness/vela/internal/ai/tool"
 	"github.com/ilaziness/vela/internal/i18n"
 	"github.com/ilaziness/vela/ui/agent/model"
 	"github.com/ilaziness/vela/ui/app"
+	"github.com/ilaziness/vela/ui/icons"
 	"github.com/ilaziness/vela/ui/layout"
 )
 
@@ -59,6 +63,13 @@ func Panel(w *gui.Window, ctrl *app.Controller) gui.View {
 	layers := []gui.View{main}
 	if st.AgentHistoryOpen {
 		layers = append(layers, historyOverlay(w, ctrl, st))
+	}
+	// Outside-click dismiss for the mode menu: a FillFill catcher above
+	// the session content. The float menu sits in its own Z layer (20),
+	// so items stay clickable; the trigger is under this overlay, so a
+	// press there closes without toggling mode.
+	if st.AgentModeMenuOpen {
+		layers = append(layers, modeMenuDismissOverlay())
 	}
 	// Unconditional for the same reason as the transcript's Stack: the
 	// history overlay adds a layer, and an ID-bearing ancestor appearing
@@ -125,7 +136,7 @@ func jumpToBottom(w *gui.Window) gui.View {
 
 // planToolName is the tool that carries the authoring plan snapshot. It is
 // rendered by planDock and kept out of the transcript bubbles.
-const planToolName = "upsert_plan"
+const planToolName = tool.UpsertPlan
 
 // planTask mirrors the upsert_plan payload (internal/ai/tool.PlanSnapshot).
 type planTask struct {
@@ -353,6 +364,10 @@ func messageView(w *gui.Window, ctrl *app.Controller, st *app.State, chat *model
 			TextStyle: style,
 			Mode:      gui.TextModeWrap,
 			Sizing:    gui.FillFit,
+			// Selectable content: drag to select, Ctrl+C to copy. FocusSkip
+			// keeps it out of the tab order.
+			Focusable: true,
+			FocusSkip: true,
 		}))
 		if row := messageAttachRow(ctrl, m); row != nil {
 			blocks = append(blocks, row)
@@ -383,7 +398,7 @@ func messageView(w *gui.Window, ctrl *app.Controller, st *app.State, chat *model
 
 	bubbleColor := th.ColorInterior
 	avatarBg := th.ColorActive
-	avatarIcon := layout.RobotIcon(layout.RobotIconCfg{
+	avatarIcon := icons.BotIcon(icons.RailIconCfg{
 		Size:  th.TextStyleIconSmall.Size,
 		Color: th.TextStyleIconSmall.Color,
 	})
@@ -580,7 +595,6 @@ func blockView(w *gui.Window, ctrl *app.Controller, st *app.State, chat *model.C
 	switch b.Kind {
 	case model.BlockReasoning:
 		key := fmt.Sprintf("reasoning-%s-%d", m.ID, idx)
-		open := st.AgentExpanded[key]
 		label := i18n.T("ai.chat.thinking")
 		if idx < len(m.Blocks)-1 || m.Status != model.MsgRunning {
 			label = i18n.T("ai.chat.thought")
@@ -597,22 +611,12 @@ func blockView(w *gui.Window, ctrl *app.Controller, st *app.State, chat *model.C
 				}),
 			},
 		}))
-		return gui.ExpandPanel(gui.ExpandPanelCfg{
-			ID:      "agent-" + key,
-			Head:    head,
-			Open:    open,
-			Sizing:  gui.FillFit,
-			Padding: bubbleCardPadding(),
-			Content: gui.Text(gui.TextCfg{Text: b.Text, TextStyle: th.TextStyleSecondary, Mode: gui.TextModeWrap, Sizing: gui.FillFit}),
-			OnToggle: func(ctx gui.EventCtx) {
-				ctx.Consume()
-				s := gui.State[app.State](ctx.Window)
-				if s.AgentExpanded == nil {
-					s.AgentExpanded = map[string]bool{}
-				}
-				s.AgentExpanded[key] = !open
-			},
-		})
+		return bubbleExpandPanel(w, st, key, head, gui.Text(gui.TextCfg{
+			Text:      b.Text,
+			TextStyle: th.TextStyleSecondary,
+			Mode:      gui.TextModeWrap,
+			Sizing:    gui.FillFit,
+		}))
 	case model.BlockTool:
 		if b.Tool != nil && b.Tool.Name == planToolName && b.Tool.Status != model.ToolAwaiting {
 			// The plan dock above the composer already renders this tool's
@@ -626,7 +630,7 @@ func blockView(w *gui.Window, ctrl *app.Controller, st *app.State, chat *model.C
 				return approvalCard(w, ctrl, ap)
 			}
 		}
-		return toolCard(st, b.Tool)
+		return toolCard(w, st, b.Tool)
 	default:
 		if strings.TrimSpace(b.Text) == "" {
 			return nil
@@ -640,12 +644,15 @@ func blockView(w *gui.Window, ctrl *app.Controller, st *app.State, chat *model.C
 			DisableExternalAPIs: true,
 			AllowRemoteImages:   false,
 			AllowLocalImages:    false,
+			// Focusable is what enables cross-block selection; the widget
+			// keeps itself out of the tab order.
+			Focusable: true,
 		})
 	}
 }
 
 // toolCard renders one tool invocation: name, status, args, output.
-func toolCard(st *app.State, t *model.ToolCall) gui.View {
+func toolCard(w *gui.Window, st *app.State, t *model.ToolCall) gui.View {
 	th := gui.CurrentTheme()
 	if t == nil {
 		return nil
@@ -658,26 +665,28 @@ func toolCard(st *app.State, t *model.ToolCall) gui.View {
 		Spacing: gui.SpacingTight,
 		Content: []gui.View{
 			gui.Text(gui.TextCfg{Text: gui.IconCode, TextStyle: th.TextStyleIconSmall, Sizing: gui.FitFit}),
-			gui.Text(gui.TextCfg{Text: toolLabel(t.Name), TextStyle: th.TextStyleBody, Sizing: gui.FitFit}),
+			gui.Text(gui.TextCfg{ID: "agent-tool-name-" + t.ID, Text: toolLabel(t.Name), TextStyle: th.TextStyleBody, Sizing: gui.FitFit}),
 			gui.Text(gui.TextCfg{Text: statusText, TextStyle: statusStyle, Sizing: gui.FillFit}),
 		},
 	}))
 
 	content := []gui.View{header}
 	if summary := toolInputSummary(t); summary != "" {
-		content = append(content, codeBlock(th, summary))
+		content = append(content, codeBlock(th, "agent-tool-in-"+t.ID, summary))
 	}
 	if t.ErrorText != "" {
 		content = append(content, gui.Text(gui.TextCfg{
+			ID:        "agent-tool-err-" + t.ID,
 			Text:      t.ErrorText,
 			TextStyle: th.TextStyleError,
 			Mode:      gui.TextModeWrap,
 			Sizing:    gui.FillFit,
+			Focusable: true,
+			FocusSkip: true,
 		}))
 	}
 	if out := rawText(t.Output); out != "" {
 		key := "tool-" + t.ID + "-out"
-		open := st.AgentExpanded[key]
 		outHead := gui.Row(layout.Flush(gui.ContainerCfg{
 			Sizing:  gui.FillFit,
 			VAlign:  gui.VAlignMiddle,
@@ -686,29 +695,14 @@ func toolCard(st *app.State, t *model.ToolCall) gui.View {
 				gui.Text(gui.TextCfg{Text: i18n.T("ai.chat.tool_output"), TextStyle: th.TextStyleSecondary, Sizing: gui.FillFit}),
 			},
 		}))
-		// The code block is built only while open: the tree is built every
-		// frame either way, and tokenizing the output is this card's
-		// expensive part.
-		outView := gui.Column(layout.Flush(gui.ContainerCfg{Sizing: gui.FillFit}))
-		if open {
-			outView = shellOutput(out)
+		// The code block is built only while the card shows it: the tree is
+		// built every frame either way, and tokenizing the output is this
+		// card's expensive part.
+		var outBody gui.View
+		if cardOpen(w, st, key) {
+			outBody = shellOutput("agent-tool-out-"+t.ID, out)
 		}
-		content = append(content, gui.ExpandPanel(gui.ExpandPanelCfg{
-			ID:      "agent-" + key,
-			Head:    outHead,
-			Open:    open,
-			Sizing:  gui.FillFit,
-			Padding: bubbleCardPadding(),
-			Content: outView,
-			OnToggle: func(ctx gui.EventCtx) {
-				ctx.Consume()
-				s := gui.State[app.State](ctx.Window)
-				if s.AgentExpanded == nil {
-					s.AgentExpanded = map[string]bool{}
-				}
-				s.AgentExpanded[key] = !open
-			},
-		}))
+		content = append(content, bubbleExpandPanel(w, st, key, outHead, outBody))
 	}
 
 	return gui.Column(layout.Flush(gui.ContainerCfg{
@@ -722,12 +716,17 @@ func toolCard(st *app.State, t *model.ToolCall) gui.View {
 	}))
 }
 
-func codeBlock(th gui.Theme, text string) gui.View {
+// codeBlock renders one plain code line. It is content, so it is
+// selectable (drag / Ctrl+C) but skipped by tab traversal.
+func codeBlock(th gui.Theme, id, text string) gui.View {
 	return gui.Text(gui.TextCfg{
+		ID:        id,
 		Text:      text,
 		TextStyle: th.TextStyleCodeSmall,
 		Mode:      gui.TextModeWrap,
 		Sizing:    gui.FillFit,
+		Focusable: true,
+		FocusSkip: true,
 	})
 }
 
@@ -736,21 +735,53 @@ func toolStatusText(th gui.Theme, s model.ToolStatus) (string, gui.TextStyle) {
 	case model.ToolAwaiting:
 		return i18n.T("ai.chat.state.awaiting_approval"), th.TextStyleSecondary
 	case model.ToolSuccess:
-		return i18n.T("ai.chat.state.done"), th.TextStyleSecondary
+		return i18n.T("ai.chat.state.done"), th.TextStyleSuccess
 	case model.ToolError:
 		return i18n.T("ai.chat.state.failed"), th.TextStyleError
 	case model.ToolDenied:
-		return i18n.T("ai.chat.state.denied"), th.TextStyleSecondary
+		return i18n.T("ai.chat.state.denied"), th.TextStyleWarning
 	default:
 		return i18n.T("ai.chat.state.running"), th.TextStyleSecondary
 	}
 }
 
+// toolLabelKeys maps builtin tool names to their localized display names.
+var toolLabelKeys = map[string]string{
+	tool.UpsertPlan:         "ai.chat.tool.upsert_plan",
+	tool.RunSSHCommand:      "ai.chat.tool.run_ssh_command",
+	tool.ReadLocalFile:      "ai.chat.tool.read_local_file",
+	tool.WriteLocalFile:     "ai.chat.tool.write_local_file",
+	tool.ListLocalDirectory: "ai.chat.tool.list_local_directory",
+	tool.WebSearch:          "ai.chat.tool.web_search",
+	tool.ReadTerminal:       "ai.chat.tool.read_terminal",
+	tool.UseSkill:           "ai.chat.tool.use_skill",
+}
+
+// toolLabel renders a tool name for humans: builtins use localized names,
+// unknown tools (e.g. MCP "<server>_<tool>") fall back to a readable form.
 func toolLabel(name string) string {
+	name = strings.TrimSpace(name)
 	if name == "" {
-		return "tool"
+		return i18n.T("ai.chat.tool.generic")
 	}
-	return name
+	if key, ok := toolLabelKeys[name]; ok {
+		// A missing translation returns the key itself; fall through to the
+		// readable form instead of showing "ai.chat.tool.<name>" in the card.
+		if label := i18n.T(key); label != key {
+			return label
+		}
+	}
+	return humanizeToolName(name)
+}
+
+// humanizeToolName turns snake_case into sentence case, e.g.
+// "github_search_repositories" -> "Github search repositories".
+func humanizeToolName(name string) string {
+	r := []rune(strings.ReplaceAll(name, "_", " "))
+	if len(r) > 0 {
+		r[0] = unicode.ToUpper(r[0])
+	}
+	return string(r)
 }
 
 // toolInputSummary renders tool args compactly; run_ssh_command shows the
@@ -762,7 +793,7 @@ func toolInputSummary(t *model.ToolCall) string {
 	var m map[string]any
 	if err := json.Unmarshal(t.Input, &m); err == nil {
 		if cmd, ok := m["command"].(string); ok && cmd != "" {
-			if t.Name == "run_ssh_command" {
+			if t.Name == tool.RunSSHCommand {
 				return "$ " + cmd
 			}
 		}
@@ -839,7 +870,7 @@ func approvalCard(w *gui.Window, ctrl *app.Controller, ap *model.Approval) gui.V
 					}),
 				},
 			})),
-			codeBlock(th, rawText(ap.Input)),
+			codeBlock(th, "agent-approval-in-"+ap.ID, rawText(ap.Input)),
 			gui.Row(layout.Flush(gui.ContainerCfg{
 				Sizing:  gui.FillFit,
 				Spacing: gui.SpacingSmall,
@@ -852,7 +883,30 @@ func approvalCard(w *gui.Window, ctrl *app.Controller, ap *model.Approval) gui.V
 // approvalButtons renders approve / run-in-terminal / deny for one pending
 // approval. The terminal button only applies to run_ssh_command and only
 // when the assistant-bound tab has a live terminal pane to type into.
+// In Ask mode, Agent-only tools (write / plan / non-read-only MCP) are
+// shown read-only: no approve or run-in-terminal; Deny remains so the
+// hold can be cleared without switching modes.
 func approvalButtons(w *gui.Window, ctrl *app.Controller, ap *model.Approval) []gui.View {
+	st := gui.State[app.State](w)
+	askLocked := st != nil && ai.IsAskMode(st.AgentMode) && !ctrl.AgentAskAllowsTool(ap.ToolName)
+	if askLocked {
+		return []gui.View{
+			gui.Text(gui.TextCfg{
+				Text:      i18n.T("ai.mode.approval_ask_readonly"),
+				TextStyle: gui.CurrentTheme().TextStyleLabel,
+				Sizing:    gui.FillFit,
+			}),
+			gui.Button(gui.ButtonCfg{
+				ID:      "agent-deny-" + ap.ID,
+				Label:   i18n.T("ai.chat.deny"),
+				Variant: gui.ButtonGhost,
+				OnClick: func(ctx gui.EventCtx) {
+					ctx.Consume()
+					ctrl.AgentRespondApproval(ap.ID, false, "")
+				},
+			}),
+		}
+	}
 	btns := []gui.View{
 		gui.Button(gui.ButtonCfg{
 			ID:      "agent-approve-" + ap.ID,
@@ -864,7 +918,7 @@ func approvalButtons(w *gui.Window, ctrl *app.Controller, ap *model.Approval) []
 			},
 		}),
 	}
-	if ap.ToolName == "run_ssh_command" && ctrl.AgentTerminalAvailable(gui.State[app.State](w)) {
+	if ap.ToolName == tool.RunSSHCommand && ctrl.AgentTerminalAvailable(st) {
 		btns = append(btns, gui.Button(gui.ButtonCfg{
 			ID:      "agent-runterm-" + ap.ID,
 			Label:   i18n.T("ai.chat.run_in_terminal"),
@@ -904,6 +958,11 @@ func composer(w *gui.Window, ctrl *app.Controller, st *app.State, chat *model.Ch
 		Text:        st.AgentDraft,
 		Placeholder: placeholder,
 		Sizing:      gui.FillFit,
+		// The frame owns the outline and the fill: a border here would read
+		// as a second, nested box.
+		SizeBorder: gui.NoBorder,
+		Colors:     gui.Flat(gui.ColorTransparent),
+		Padding:    gui.NewPadding(2, 4, 2, 4),
 		// A Fit-height Input takes its height from the text, so a stated
 		// Height is added on top of the content instead of floor-ing it.
 		// Min/Max bound the growth: the field stays one line tall when
@@ -913,14 +972,17 @@ func composer(w *gui.Window, ctrl *app.Controller, st *app.State, chat *model.Ch
 		Disabled:  !svcReady,
 		OnTextChanged: func(text string, ctx gui.EventCtx) {
 			gui.State[app.State](ctx.Window).AgentDraft = text
+			ctrl.NoteActivity()
 		},
 	})
 
+	modelOpts := ctrl.AgentProviderOptions()
+	hasModels := len(modelOpts) > 0
 	action := gui.Button(gui.ButtonCfg{
 		ID:            "agent-send",
 		Variant:       gui.ButtonPrimary,
 		FocusDisabled: true,
-		Disabled:      !svcReady || (!running && strings.TrimSpace(st.AgentDraft) == ""),
+		Disabled:      !svcReady || (!running && (!hasModels || strings.TrimSpace(st.AgentDraft) == "")),
 		Content: []gui.View{
 			gui.Text(gui.TextCfg{
 				Text:      map[bool]string{true: gui.IconStop, false: gui.IconPaperPlane}[running],
@@ -929,6 +991,7 @@ func composer(w *gui.Window, ctrl *app.Controller, st *app.State, chat *model.Ch
 		},
 		OnClick: func(ctx gui.EventCtx) {
 			ctx.Consume()
+			closeAgentModeMenu(ctx.Window)
 			s := gui.State[app.State](ctx.Window)
 			if running {
 				ctrl.AgentStop()
@@ -945,41 +1008,121 @@ func composer(w *gui.Window, ctrl *app.Controller, st *app.State, chat *model.Ch
 		},
 	})
 
+	// Theme ghost inset is ~12px L/R — too wide for a lone paperclip.
 	attachBtn := layout.IconTipButton(layout.IconTipButtonCfg{
-		ID:       "agent-attach",
-		Glyph:    gui.IconFile,
+		ID: "agent-attach",
+		IconView: icons.PaperclipIcon(icons.PaperclipIconCfg{
+			Size:  th.TextStyleIconSmall.Size,
+			Color: th.TextStyleIconSmall.Color,
+		}),
 		Tip:      i18n.T("ai.attach.add"),
 		Th:       th,
 		Variant:  gui.ButtonGhost,
+		Padding:  gui.PadVH(4, 4),
 		Disabled: !svcReady || running,
 		OnClick: func(ctx gui.EventCtx) {
 			ctx.Consume()
+			closeAgentModeMenu(ctx.Window)
 			ctrl.AgentPickAttachments(ctx.Window)
 		},
 	})
+
+	var selectedModel []string
+	if st.AgentSelectedProviderID != "" {
+		selectedModel = []string{st.AgentSelectedProviderID}
+	} else if len(modelOpts) > 0 {
+		selectedModel = []string{modelOpts[0].Value}
+	}
+	modelSelect := gui.Select(gui.SelectCfg{
+		ID:            "agent-model-select",
+		Options:       modelOpts,
+		Selected:      selectedModel,
+		Placeholder:   i18n.T("settings.ai.select_model"),
+		Sizing:        gui.FillFit,
+		MinWidth:      40,
+		MaxWidth:      160,
+		NoWrap:        true,
+		FloatZIndex:   20,
+		Padding:       gui.PadVH(4, 6),
+		FocusDisabled: true,
+		Disabled:      !svcReady || running || !hasModels,
+		A11YCfg:       gui.A11YCfg{A11YLabel: i18n.T("settings.ai.select_model")},
+		OnSelect: func(vals []string, ctx gui.EventCtx) {
+			ctx.Consume()
+			closeAgentModeMenu(ctx.Window)
+			if len(vals) > 0 {
+				ctrl.AgentSetProvider(ctx.Window, vals[0])
+			}
+		},
+	})
+
+	// Tight clip: the theme's focus glow paints outside the field and would
+	// read as a second outline inside the frame.
+	fieldClip := gui.Column(layout.Flush(gui.ContainerCfg{
+		Sizing:  gui.FillFit,
+		Clip:    true,
+		Content: []gui.View{input},
+	}))
 
 	body := []gui.View{}
 	if row := draftAttachRow(ctrl, st.AgentAttachments); row != nil {
 		body = append(body, row)
 	}
 	body = append(body,
-		input,
+		fieldClip,
 		gui.Row(layout.Flush(gui.ContainerCfg{
-			ID:     "agent-composer-actions",
-			Sizing: gui.FillFit,
-			VAlign: gui.VAlignMiddle,
+			ID:      "agent-composer-actions",
+			Sizing:  gui.FillFit,
+			Spacing: gui.SpacingTight,
+			VAlign:  gui.VAlignMiddle,
 			Content: []gui.View{
 				attachBtn,
+				modeSwitch(ctrl, st, !svcReady || running),
 				gui.Row(layout.Flush(gui.ContainerCfg{Sizing: gui.FillFit})),
+				modelSelect,
 				action,
 			},
 		})),
 	)
+	box := gui.Column(layout.Flush(gui.ContainerCfg{
+		ID:          "agent-composer-box",
+		Sizing:      gui.FillFit,
+		Spacing:     gui.SpacingTight,
+		Padding:     gui.NewPadding(8, 6, 6, 6),
+		Color:       th.ColorBackground,
+		ColorBorder: th.ColorBorder,
+		SizeBorder:  gui.BorderThin,
+		Radius:      gui.RadiusLarge,
+		// Focus is applied after arrange and can move without a rebuild, so
+		// the frame recolors itself every frame.
+		AmendLayout: func(ctx gui.EventCtx) {
+			if ctx.Layout == nil || ctx.Window == nil {
+				return
+			}
+			border := th.ColorBorder
+			if app.FocusInAgentComposer(ctx.Window) {
+				border = th.ColorBorderFocus
+			}
+			ctx.Layout.Shape.ColorBorder = border
+		},
+		// The frame reads as one field, so a press on its own padding puts
+		// the caret in the draft instead of clearing focus.
+		OnClick: func(ctx gui.EventCtx) {
+			ctx.Consume()
+			if !svcReady {
+				return
+			}
+			if ids := ctx.Window.ResolveID("agent-composer"); len(ids) > 0 {
+				ctx.Window.SetFocus(ids[0])
+			}
+		},
+		Content: body,
+	}))
 	return gui.Column(layout.Flush(gui.ContainerCfg{
 		ID:      "agent-composer-row",
 		Sizing:  gui.FillFit,
 		Spacing: gui.SpacingTight,
-		Padding: gui.NewPadding(6, 8, 8, 8),
-		Content: body,
+		Padding: gui.NewPadding(4, 6, 6, 6),
+		Content: []gui.View{box},
 	}))
 }

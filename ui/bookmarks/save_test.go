@@ -44,6 +44,14 @@ func newBookmarkSaveWindow(t *testing.T) (*gui.Window, *Deps, *State, string) {
 
 func saveClick(t *testing.T, w *gui.Window, leaf string) {
 	t.Helper()
+	// Upstream fades editor bodies and dialogs in and shows transient
+	// toasts; settle animations and expire any toast before clicking so
+	// TestClick sees and hits the intended leaf. A toast's enter callback
+	// arms its dismiss animation, so expiring one needs several steps.
+	for range 4 {
+		w.TestStep(4 * time.Second)
+		w.TestRender(nil)
+	}
 	ids := w.ResolveID(leaf)
 	if len(ids) != 1 {
 		t.Fatalf("%s resolves to %d targets", leaf, len(ids))
@@ -146,7 +154,7 @@ func TestBookmarkManagerFirstSavePersistsAndReloads(t *testing.T) {
 	saveClick(t, w, "bm-save")
 	waitBookmarkSave(t, w, st)
 	if st.Draft.ID != id || st.Dirty {
-		t.Fatal("update did not keep the persisted bookmark identity")
+		t.Fatalf("update did not keep the persisted bookmark identity: id=%q have=%q dirty=%v busy=%v title=%q editing=%v dialog=%v", id, st.Draft.ID, st.Dirty, st.Busy, st.Draft.Title, st.Editing, w.DialogIsVisible())
 	}
 	bookmarkSavePreview(t, w, "bookmark-saved-editor")
 	if err := d.DB.Close(); err != nil {

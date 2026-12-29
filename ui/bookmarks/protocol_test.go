@@ -2,6 +2,7 @@ package bookmarks
 
 import (
 	"testing"
+	"time"
 
 	"github.com/go-gui-org/go-gui/gui"
 	"go.uber.org/zap"
@@ -18,9 +19,20 @@ func clickBookmarkSegment(t *testing.T, w *gui.Window, leaf string, index int) {
 	if len(ids) != 1 {
 		t.Fatalf("%s resolves to %d targets", leaf, len(ids))
 	}
-	if err := w.TestClick(gui.ScopeIDN(ids[0], "opt", index)); err != nil {
+	w.TestStep(400 * time.Millisecond)
+	target := gui.ScopeIDN(ids[0], "opt", index)
+	if leaf == "bm-tabs" {
+		// Upstream replaced the category Segment with a TabBar keyed by tab ID.
+		tabs := []string{tabBasic, tabConnection, tabAuth, tabSession}
+		if index < 0 || index >= len(tabs) {
+			t.Fatalf("tab index %d out of range", index)
+		}
+		target = gui.ScopeID(ids[0], "tab", tabs[index])
+	}
+	if err := w.TestClick(target); err != nil {
 		t.Fatal(err)
 	}
+	w.TestStep(400 * time.Millisecond)
 	w.TestRender(nil)
 }
 
@@ -94,7 +106,7 @@ func TestSFTPBookmarkSelectorSaveAndReopen(t *testing.T) {
 		t.Fatal(err)
 	}
 	if got.Protocol != "sftp" || got.Title != "edited-sftp" || got.Password != "test-login-secret" || got.PrivateKeyPassword != "key-secret" || got.ProxyPassword != "proxy-secret" || got.ProxyJumpID != "ssh-jump" {
-		t.Fatal("SFTP bookmark did not survive database reopen")
+		t.Fatalf("SFTP bookmark did not survive database reopen: proto=%q title=%q pwOK=%v keyOK=%v proxyPWOK=%v jump=%q (want jump=%q)", got.Protocol, got.Title, got.Password == "test-login-secret", got.PrivateKeyPassword == "key-secret", got.ProxyPassword == "proxy-secret", got.ProxyJumpID, "ssh-jump")
 	}
 }
 
@@ -227,7 +239,7 @@ func TestSFTPBookmarkHidesTerminalTabKeepsAuthentication(t *testing.T) {
 		t.Fatal("SFTP restored a terminal-only tab")
 	}
 	tabs := w.ResolveID("bm-tabs")[0]
-	if _, ok := w.TestRender(nil).FindByID(gui.ScopeIDN(tabs, "opt", 3)); ok {
+	if _, ok := w.TestRender(nil).FindByID(gui.ScopeID(tabs, "tab", tabSession)); ok {
 		t.Fatal("SFTP editor offers a terminal session tab")
 	}
 	clickBookmarkSegment(t, w, "bm-tabs", 2)

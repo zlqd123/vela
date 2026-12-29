@@ -47,16 +47,27 @@ func installKeybindCommands(w *gui.Window, rt *app.Runtime) {
 			action: keybind.PanelQuickConnect,
 			exec:   func(_ *gui.Event, w *gui.Window) { shell.ToggleQuickConnect(w, rt.Ctrl) },
 		},
+		{
+			action: keybind.AIModeToggle,
+			exec:   func(_ *gui.Event, w *gui.Window) { rt.Ctrl.AgentToggleMode(w) },
+			can:    func(w *gui.Window) bool { return rt.Ctrl.AgentModeShortcutActive(w) },
+		},
 	}
 	for _, s := range specs {
 		id := keybindCommandID + s.action
 		w.UnregisterCommand(id)
+		can := s.can
 		cmd := gui.Command{
-			ID:         id,
-			Label:      labels[s.action],
-			Execute:    s.exec,
-			CanExecute: s.can,
-			Global:     true,
+			ID:      id,
+			Label:   labels[s.action],
+			Execute: s.exec,
+			CanExecute: func(win *gui.Window) bool {
+				if rt.Ctrl.IdleLocked() {
+					return false
+				}
+				return can == nil || can(win)
+			},
+			Global: true,
 		}
 		if logical, ok := bindings[s.action]; ok {
 			if sc, ok := keybindui.ShortcutFor(logical); ok {

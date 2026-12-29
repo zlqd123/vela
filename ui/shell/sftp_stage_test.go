@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"github.com/go-gui-org/go-gui/gui"
 	"github.com/go-gui-org/go-gui/gui/backend/soft"
@@ -95,8 +96,10 @@ func TestSFTPStageGeometry(t *testing.T) {
 					if queue {
 						transfers := lookup("transfer-panel-sftp").Shape
 						closeTo("file/transfer edge", end, transfers.X)
-						closeTo("transfer top", transfers.Y, panel.Y)
-						closeTo("transfer height", transfers.Height, panel.Height)
+						// Upstream's shared end-side SidePanel draws a 1px frame, so the
+						// docked transfer panel is inset one pixel top and bottom.
+						closeTo("transfer top", transfers.Y, panel.Y+1)
+						closeTo("transfer height", transfers.Height, panel.Height-2)
 						closeTo("transfer width", transfers.Width, 360)
 						end = transfers.X + transfers.Width
 						t.Logf("transfers x=%.1f y=%.1f w=%.1f h=%.1f", transfers.X, transfers.Y, transfers.Width, transfers.Height)
@@ -114,6 +117,11 @@ func TestSFTPStageGeometry(t *testing.T) {
 					x, y := transferButton.X+transferButton.Width/2, transferButton.Y+transferButton.Height/2
 					w.EventFn(&gui.Event{Type: gui.EventMouseDown, MouseButton: gui.MouseLeft, MouseX: x, MouseY: y})
 					w.EventFn(&gui.Event{Type: gui.EventMouseUp, MouseButton: gui.MouseLeft, MouseX: x, MouseY: y})
+					// Upstream's tool SidePanel slides open; let the 260ms tween settle
+					// before asserting the newly opened queue is laid out.
+					w.TestStep(0)
+					_ = w.TestRender(nil)
+					w.TestStep(400 * time.Millisecond)
 					root = w.TestRender(nil)
 					if st.Tabs[0].TransferOpen == queue {
 						t.Fatal("transfer rail button did not toggle the queue")

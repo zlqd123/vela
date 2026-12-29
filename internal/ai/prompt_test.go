@@ -153,6 +153,17 @@ func TestBuildSystemPromptEmptyOrInvalidPlanSkipped(t *testing.T) {
 	}
 }
 
+func TestBuildSystemPromptPlanWithoutTitle(t *testing.T) {
+	plan := `{"tasks":[{"id":"1","title":"A","status":"pending"}]}`
+	got := BuildSystemPromptOpts(PromptOptions{PlanJSON: plan, UILanguage: "en"})
+	if !strings.Contains(got, "## Current plan") || !strings.Contains(got, "- [pending] A (id=1)") {
+		t.Fatalf("expected task line without title:\n%s", got)
+	}
+	if strings.Contains(got, "- Title:") {
+		t.Fatalf("expected blank title line to be omitted:\n%s", got)
+	}
+}
+
 func TestBuildSystemPromptScopeLimitsToOperations(t *testing.T) {
 	got := BuildSystemPromptOpts(PromptOptions{UILanguage: "en"})
 	for _, want := range []string{
@@ -189,6 +200,56 @@ func TestFallbackSystemPromptCoversHardRules(t *testing.T) {
 	off := fallbackSystemPrompt(PromptOptions{}, "en")
 	if strings.Contains(off, "run_ssh_command") || strings.Contains(off, "web_search") || strings.Contains(off, "read_local_file") {
 		t.Fatalf("disabled tools must stay out of fallback:\n%s", off)
+	}
+}
+
+func TestBuildSystemPromptAskAllowsQueryForbidsWrite(t *testing.T) {
+	got := BuildSystemPromptOpts(PromptOptions{
+		Ask:             true,
+		EnableSSH:       true,
+		EnableFS:        true,
+		EnableWebSearch: true,
+		AllowDirs:       []string{`D:\data`},
+		SSH:             &SSHPromptContext{Host: "h.example", Port: 22, User: "u"},
+		UILanguage:      "en",
+	})
+	for _, want := range []string{
+		"Query-focused Ask mode",
+		"run_ssh_command",
+		"query/read-only",
+		"use_skill",
+		"read_local_file",
+		"list_local_directory",
+		"web_search",
+		"read_terminal",
+		`D:\data`,
+	} {
+		if !strings.Contains(got, want) {
+			t.Fatalf("expected %q in ask prompt:\n%s", want, got)
+		}
+	}
+	for _, banned := range []string{
+		"write_local_file",
+		"upsert_plan",
+	} {
+		if strings.Contains(got, banned) {
+			t.Fatalf("ask prompt must not contain %q:\n%s", banned, got)
+		}
+	}
+}
+
+func TestFallbackAskAllowsQueryForbidsWrite(t *testing.T) {
+	got := fallbackSystemPrompt(PromptOptions{
+		Ask: true, EnableSSH: true, EnableFS: true, EnableWebSearch: true,
+	}, "en")
+	if !strings.Contains(got, "query-focused") {
+		t.Fatalf("expected ask query-focused wording:\n%s", got)
+	}
+	if !strings.Contains(got, "run_ssh_command") {
+		t.Fatalf("ask fallback must offer query SSH:\n%s", got)
+	}
+	if strings.Contains(got, "write_local_file") || strings.Contains(got, "upsert_plan") {
+		t.Fatalf("ask fallback must not offer write or plan tools:\n%s", got)
 	}
 }
 

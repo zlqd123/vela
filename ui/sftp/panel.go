@@ -12,8 +12,21 @@ import (
 	"github.com/ilaziness/vela/ui/layout"
 )
 
-// View fills its allocated stage. SSH may place it above a terminal;
-// file protocols use it directly and keep the file interface open.
+// collapseOverhead is the width the dual-pane layout spends on chrome
+// the remote pane does not span: the transfer column and the two 1px
+// dividers. Collapsed mode keeps the remote pane at its dual-pane
+// width, so this is what the stage loses twice over. The panel adds no
+// padding of its own — both layouts span the stage edge to edge, so
+// toggling the local pane never changes the surface the panes sit on.
+const collapseOverhead float32 = transferColWidth + 2
+
+// CollapseOverhead reports the dual-pane chrome width that the collapsed
+// panel leaves out, so the shell can size the collapsed panel to the
+// remote pane's dual-pane width.
+func CollapseOverhead() float32 { return collapseOverhead }
+
+// View builds the full-panel overlay. It must be placed as the top
+// layer of a gui.Stack covering only the terminal stage.
 func View(w *gui.Window, ctrl *app.Controller, tab *app.Tab) gui.View {
 	sessID := tab.SessID
 	s := ctrl.SFTPStateFor(w, sessID)
@@ -22,9 +35,9 @@ func View(w *gui.Window, ctrl *app.Controller, tab *app.Tab) gui.View {
 	var body gui.View
 	switch {
 	case s == nil:
-		body = gui.Label(i18n.T("common.loading"), th.TextStyleSecondary)
+		body = panelLoadingView()
 	case s.Status == app.SFTPLoading && len(s.RemoteEntries) == 0 && len(s.LocalEntries) == 0:
-		body = gui.Label(i18n.T("common.loading"), th.TextStyleSecondary)
+		body = panelLoadingView()
 	case s.Status == app.SFTPError && len(s.RemoteEntries) == 0:
 		body = gui.Column(gui.ContainerCfg{
 			Sizing:  gui.FillFill,
@@ -50,14 +63,19 @@ func View(w *gui.Window, ctrl *app.Controller, tab *app.Tab) gui.View {
 		body = panesRow(w, ctrl, tab, s)
 	}
 
+	// The panel spans the stage edge to edge in both layouts: no inner
+	// padding, and the pane surface color so no darker frame shows
+	// around the panes. Padding only in dual-pane made the surface
+	// inset when expanded but flush when collapsed, which read as a
+	// jump on toggle.
 	return gui.Column(layout.Flush(gui.ContainerCfg{
 		// OpenSFTP parks keyboard focus here; Escape closes only an SSH
 		// overlay. File protocols keep this as their permanent session stage.
 		ID:           app.SFTPPanelID,
 		Focusable:    true,
 		Sizing:       gui.FillFill,
-		Color:        th.ColorBackground,
-		Padding:      gui.PaddingSmall,
+		Color:        th.ColorPanel,
+		Padding:      gui.PaddingNone,
 		Clip:         true,
 		ClipContents: true,
 		OnAnyClick:   swallowUnhandled,
@@ -81,9 +99,95 @@ func swallowUnhandled(ctx gui.EventCtx) {
 	}
 }
 
-// panelKey handles Escape and file shortcuts only while the file list owns
-// focus. Inputs, menus and dialogs retain their own keyboard handling; global
-// application commands are dispatched by go-gui before this callback.
+const (
+	// busyScrimOpacity dims the pane content behind a loading overlay.
+	busyScrimOpacity float32 = 0.6
+	// loadingSpinnerSize is the spinner size shared by the first-load
+	// panel and the per-pane overlay.
+	loadingSpinnerSize float32 = 28
+)
+
+// loadingContent centers a spinner and label: the shared body of the
+// first-load panel and the per-pane busy overlay.
+func loadingContent(id, label string, th gui.Theme) []gui.View {
+	return []gui.View{
+		gui.SvgSpinner(gui.SvgSpinnerCfg{
+			ID:     id + "-spin",
+			Kind:   gui.SvgSpinner90Ring,
+			Width:  loadingSpinnerSize,
+			Height: loadingSpinnerSize,
+		}),
+		gui.Text(gui.TextCfg{Text: label, TextStyle: th.TextStyleSecondary, Sizing: gui.FitFit}),
+	}
+}
+
+// panelLoadingView is the whole-panel spinner shown until the first
+// listings land.
+func panelLoadingView() gui.View {
+	th := gui.CurrentTheme()
+	return gui.Column(layout.Flush(gui.ContainerCfg{
+		ID:      "sftp-panel-loading",
+		Sizing:  gui.FillFill,
+		VAlign:  gui.VAlignMiddle,
+		HAlign:  gui.HAlignCenter,
+		Spacing: gui.SpacingSmall,
+		Content: loadingContent("sftp-panel-loading", i18n.T("common.loading"), th),
+	}))
+}
+
+// paneBusyOverlay dims a pane while its listing or an operation is in
+// flight and swallows pointer events, so stale rows cannot be acted on
+// mid-load.
+func paneBusyOverlay(id, label string) gui.View {
+	th := gui.CurrentTheme()
+	return gui.Column(layout.Flush(gui.ContainerCfg{
+		ID:          id,
+		Sizing:      gui.FillFill,
+		VAlign:      gui.VAlignMiddle,
+		HAlign:      gui.HAlignCenter,
+		Spacing:     gui.SpacingSmall,
+		Color:       th.ColorPanel.WithOpacity(busyScrimOpacity),
+		OnAnyClick:  swallowUnhandled,
+		OnMouseDown: swallowUnhandled,
+		OnMouseUp:   swallowUnhandled,
+		OnMouseMove: swallowUnhandled,
+		Content:     loadingContent(id, label, th),
+	}))
+}
+
+// paneBusyLabel picks the pane's overlay text: an explicit operation
+// label wins over the listing one, "" means idle.
+func paneBusyLabel(s *app.SFTPState, remote bool) string {
+	busy, nav := s.LocalBusy, s.LocalNav
+	if remote {
+		busy, nav = s.RemoteBusy, s.RemoteNav
+	}
+	if busy != "" {
+		return busy
+	}
+	if nav != "" {
+		return i18n.T("common.loading")
+	}
+	return ""
+}
+
+// paneListLayers stacks a pane's file list under its busy overlay. The
+// Stack is unconditional so the list's effective ID, and the scroll
+// offset keyed by it, keeps the same ancestry in both states.
+func paneListLayers(remote bool, list gui.View, label string) gui.View {
+	id := paneID(remote) + "-list"
+	layers := []gui.View{list}
+	if label != "" {
+		layers = append(layers, paneBusyOverlay(id+"-busy", label))
+	}
+	return gui.Stack(layout.Flush(gui.ContainerCfg{
+		ID:      id + "-stack",
+		Sizing:  gui.FillFill,
+		Content: layers,
+	}))
+}
+
+// panelKey closes the panel on Escape when no dialog is open.
 func panelKey(ctx gui.EventCtx, ctrl *app.Controller, tab *app.Tab) {
 	e := ctx.Event
 	if e != nil && e.Type == gui.EventKeyDown && !ctx.Handled() && !ctx.Window.DialogIsVisible() {
@@ -162,18 +266,25 @@ func focusFilePane(ctx gui.EventCtx, s *app.SFTPState, remote bool) {
 }
 
 // panesRow lays out local | transfer column | remote, with a thin
-// separator on each side of the transfer column.
+// separator on each side of the transfer column. When the local pane
+// is collapsed only the remote pane remains (shell places it beside
+// the terminal). Expanding the local pane fades it and the transfer
+// column in; the layout switch itself stays instant.
 func panesRow(w *gui.Window, ctrl *app.Controller, tab *app.Tab, s *app.SFTPState) gui.View {
+	if s.LocalCollapsed {
+		return paneView(w, ctrl, tab, s, true)
+	}
 	th := gui.CurrentTheme()
+	alpha := layout.FadeAlpha(w, app.SFTPLocalFadeAnimID(tab.SessID), s.LocalFade)
 	return gui.Row(layout.Flush(gui.ContainerCfg{
 		ID:      "sftp-panes",
 		Sizing:  gui.FillFill,
 		Spacing: gui.NoSpacing,
 		Content: []gui.View{
-			paneView(w, ctrl, tab, s, false),
-			vDivider(th),
-			transferColumn(ctrl, tab, s),
-			vDivider(th),
+			layout.Fade(alpha, gui.FillFill, paneView(w, ctrl, tab, s, false)),
+			vDivider("sftp-divider-left", th, alpha),
+			transferColumn(ctrl, tab, s, alpha),
+			vDivider("sftp-divider-right", th, alpha),
 			paneView(w, ctrl, tab, s, true),
 		},
 	}))
@@ -181,11 +292,15 @@ func panesRow(w *gui.Window, ctrl *app.Controller, tab *app.Tab, s *app.SFTPStat
 
 // vDivider is the 1px separator between a file pane and the transfer
 // column. ColorInterior reads clearly against the panel surface,
-// unlike the faint default border color.
-func vDivider(th gui.Theme) gui.View {
+// unlike the faint default border color. It fades with the local group:
+// its width lives on the container, so the fade goes through AmendLayout
+// rather than layout.Fade's wrapper.
+func vDivider(id string, th gui.Theme, alpha float32) gui.View {
 	return gui.Column(layout.Flush(gui.ContainerCfg{
-		Sizing: gui.FixedFill,
-		Width:  1,
-		Color:  th.ColorInterior,
+		ID:          id,
+		Sizing:      gui.FixedFill,
+		Width:       1,
+		Color:       th.ColorInterior,
+		AmendLayout: layout.FadeAmend(alpha),
 	}))
 }

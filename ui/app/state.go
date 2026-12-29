@@ -6,6 +6,7 @@ import (
 	"github.com/ilaziness/vela/internal/termio"
 	agentmodel "github.com/ilaziness/vela/ui/agent/model"
 	"github.com/ilaziness/vela/ui/chrome"
+	"github.com/ilaziness/vela/ui/layout"
 	"github.com/ilaziness/vela/ui/protocol"
 )
 
@@ -55,12 +56,31 @@ type Pane struct {
 	Protocol   termio.Protocol
 	BookmarkID string
 	OwnerKey   string
+	// ExecCmd is set for PTY-exec panes (docker exec / logs). Empty for
+	// normal login shells. When the remote process exits, ExecEnded
+	// becomes true and the Term scrollback is kept until the tab closes.
+	ExecCmd   string
+	ExecEnded bool
 }
 
 // paneIsEmpty reports whether the slot holds no session and no
 // reconnect state — the only state a drop or dial may fill.
 func paneIsEmpty(p Pane) bool {
 	return p.SessID == "" && p.Status == TabStatusIdle
+}
+
+// TabBarMetrics is what the tab bar measured in the last layout: the width
+// the chips may use, the ⋮ trigger's width, each chip's natural width keyed
+// by its layout ID, and the tab count those numbers belong to. The bar picks
+// its hidden set from these numbers instead of go-gui's overflow pass, which
+// decides against an earlier sizing pass inside a splitter pane.
+type TabBarMetrics struct {
+	Available float32
+	Trigger   float32
+	Chips     map[string]float32
+	// Count is len(Tabs) when the numbers were taken; a stale count means the
+	// tab list changed since and the next layout has to place the tabs.
+	Count int
 }
 
 // Tab is one main-area tab.
@@ -76,8 +96,10 @@ type Tab struct {
 	// PerfOpen remembers whether this tab's performance panel is shown
 	// on the right-side tool rail.
 	PerfOpen bool
-	// SFTPOpen remembers whether this tab's SFTP panel covers the
-	// terminal stage. The terminal keeps running underneath.
+	// SFTPOpen remembers whether this tab's SFTP panel is shown. Dual
+	// pane stacks over the terminal; collapsed local mode places the
+	// remote pane beside it instead. Mutually exclusive with the other
+	// right tool panels at the toggle level.
 	SFTPOpen bool
 	// TransferOpen remembers whether this tab's transfer panel is shown
 	// on the right-side tool rail.
@@ -89,6 +111,16 @@ type Tab struct {
 	// is shown on the right-side tool rail. Available for every
 	// connected session protocol, not only SSH.
 	CommandsOpen bool
+	// DockerOpen remembers whether this tab's container panel is shown
+	// on the right-side tool rail (SSH only).
+	DockerOpen bool
+	// LastRightTool remembers the last non-SFTP tool panel shown in the
+	// end-side Sidebar so close animations still have content while
+	// Open flips to false. Not used for SFTP (cover/collapse layout).
+	LastRightTool PanelKind
+	// PendingTool is the panel that opens once the outgoing one has
+	// finished sliding out (A→B switch). PanelNone when nothing waits.
+	PendingTool PanelKind
 	// BookmarkID scopes persisted tunnel rules for this session: set
 	// when the tab was dialed from a saved bookmark, empty for quick
 	// connects (whose tunnels stay temporary).
@@ -131,18 +163,55 @@ type DragPane struct {
 
 // State is the per-window gui.State root (immediate-mode data only).
 type State struct {
-	ActiveNav      string
-	SideVisible    bool
-	Tabs           []Tab
-	ActiveTab      string
+	ActiveNav   string
+	SideVisible bool
+	Tabs        []Tab
+	ActiveTab   string
+	// TabOverflowAt is the index of the first tab chip the bar could not
+	// fit; len(Tabs) means every chip fit. The bar recomputes it from the
+	// measurements in TabBarMetrics.
+	TabOverflowAt int
+	// TabOverflowOpen shows the ⋮ dropdown listing the hidden tabs.
+	TabOverflowOpen bool
+	// TabBarMetrics is what the tab bar measured about itself in the last
+	// layout.
+	TabBarMetrics TabBarMetrics
+	// TabContentFade is the active tab's content opacity while the
+	// region fades in, and TabContentKey is what that region last showed
+	// (tab + terminal/form). A difference restarts the fade.
+	TabContentFade float32
+	TabContentKey  string
 	Busy           bool
 	SearchQuery    string
 	BookmarkGroups []*bookmark.Group
+	// ConnectTreeExpanded tracks open groups (g:name) in the quick-connect tree.
+	ConnectTreeExpanded map[string]bool
+	// ConnectTreeSelected is the highlighted qc-tree node id (g:… / b:…).
+	ConnectTreeSelected string
+	// ConnectTreeClicks arms double-click-to-connect on bookmark rows.
+	ConnectTreeClicks NodeClickArm
 	// AgentOpen shows the AI assistant side panel docked on the right edge.
 	AgentOpen bool
-	// AgentRatio is the terminal share of the stage/agent splitter (0..1);
-	// the agent pane is clamped to at most 60% of the stage width.
+	// AgentKeepContent remembers that the assistant Sidebar has been shown
+	// so close animations still have Panel content while Open flips to
+	// false (same role as Tab.LastRightTool for tool panels).
+	AgentKeepContent bool
+	// AgentRatio is the first-pane share of the agent split currently
+	// rendered. A drag writes it, and so does the open/close slide, so
+	// the dock has one animated value rather than two competing ones.
 	AgentRatio float32
+	// AgentDockShare is the dock's remembered share of the split, as
+	// dragged by the user. Kept apart from AgentRatio so a slide does
+	// not overwrite the preference. Zero means never dragged.
+	AgentDockShare float32
+	// AgentDockWidth is the dock width in pixels saved by a previous
+	// run (local-state.toml). Zero means never resized; the default
+	// width applies instead.
+	AgentDockWidth float32
+	// AgentStageWidth is the splitter's width from the last frame. The
+	// default dock width is a pixel value, so converting it to a share
+	// needs the stage it will be applied to.
+	AgentStageWidth float32
 	// AgentSessionID selects the active AI chat session.
 	AgentSessionID string
 	// AgentSessions feeds the session picker list.
@@ -152,6 +221,17 @@ type State struct {
 	// AgentHistoryOpen shows the session-history sub-panel inside the
 	// assistant sidebar.
 	AgentHistoryOpen bool
+	// AgentMode is the assistant tool gate: "ask" (query-focused) or "agent".
+	// Empty means ask. It is app-wide (local_state ai.agent_mode),
+	// not per session, and switching it does not clear the draft.
+	AgentMode string
+	// AgentModeMenuOpen shows the Ask/Agent dropdown next to the
+	// composer mode trigger. Render hides the menu while generating or
+	// when AI is not ready; BeginRun call sites clear this flag so it
+	// does not reopen after the run ends.
+	AgentModeMenuOpen bool
+	// AgentSelectedProviderID is the active AI provider ID in the composer.
+	AgentSelectedProviderID string
 	// AgentDraft is the composer text.
 	AgentDraft string
 	// AgentAttachments are files queued in the composer. Picker items use
@@ -168,14 +248,26 @@ type State struct {
 	// previous frame, so the first one is not enough to confirm the
 	// position when a longer chat replaces a shorter one.
 	AgentScrollPushed bool
-	// AgentExpanded tracks open ExpandPanel sections (reasoning, tool IO)
-	// keyed by "reasoning-<msgID>-<blockIdx>" / "tool-<callID>-in|out".
+	// AgentExpanded tracks open ExpandPanel sections outside the message
+	// bubbles (the plan dock), keyed by section name.
 	AgentExpanded map[string]bool
+	// AgentCards holds the collapsible cards inside message bubbles, keyed
+	// by "reasoning-<msgID>-<blockIdx>" / "tool-<callID>-out".
+	AgentCards map[string]*AgentCard
 
 	// SFTP holds per-session SFTP panel state, keyed by session id.
 	// Entries are created lazily when a panel opens and survive tab
 	// switches; they are dropped when the session dies.
 	SFTP map[string]*SFTPState
+
+	// SFTPViewer is the window-wide read-only remote file modal.
+	SFTPViewer    *SFTPViewerState
+	SFTPViewerSeq int
+
+	// SFTPStageWidth is the terminal stage's width from the last frame.
+	// The collapsed remote pane keeps the dual-pane remote width, which
+	// is derived from the stage, so the shell reports it every frame.
+	SFTPStageWidth float32
 
 	// Frameless and BarClicks are window chrome captured at creation:
 	// WindowCfg.Decorations is fixed when the window is made, so
@@ -200,6 +292,12 @@ type State struct {
 	defaultsOK bool
 }
 
+// AgentCard is one collapsible card inside a message bubble: the open
+// state it is heading for, the eased progress of its height tween, and the
+// body height measured on the last frame. One value per card keeps the
+// three in step. The motion itself lives in layout.Accordion.
+type AgentCard = layout.AccordionCard
+
 // EnsureDefaults seeds first-run state.
 func (s *State) EnsureDefaults(newDraft func() protocol.Draft) {
 	if !s.defaultsOK {
@@ -215,6 +313,12 @@ func (s *State) EnsureDefaults(newDraft func() protocol.Draft) {
 	}
 	if s.AgentExpanded == nil {
 		s.AgentExpanded = make(map[string]bool)
+	}
+	if s.AgentCards == nil {
+		s.AgentCards = make(map[string]*AgentCard)
+	}
+	if s.ConnectTreeExpanded == nil {
+		s.ConnectTreeExpanded = make(map[string]bool)
 	}
 	if s.PaneRects == nil {
 		s.PaneRects = make(map[string]PaneRect)
@@ -308,6 +412,40 @@ func (s *State) InsertTabAfter(afterID string, t Tab) {
 	s.Tabs = append(s.Tabs, t)
 }
 
+// IndexOfTab is the position of a tab, or -1.
+func (s *State) IndexOfTab(id string) int {
+	for i := range s.Tabs {
+		if s.Tabs[i].ID == id {
+			return i
+		}
+	}
+	return -1
+}
+
+// SwapTabs exchanges two tab positions.
+func (s *State) SwapTabs(i, j int) {
+	s.Tabs[i], s.Tabs[j] = s.Tabs[j], s.Tabs[i]
+}
+
+// PromoteActiveTab swaps the active tab into the last visible slot when the
+// last layout hid it, so the tab bar always shows what the user is looking
+// at. It does nothing before the first measurement, when the tab list changed
+// since that measurement (the next layout places the tab), or when the tab is
+// already in the bar. Reports whether anything moved.
+func (s *State) PromoteActiveTab() bool {
+	m := &s.TabBarMetrics
+	at := s.TabOverflowAt
+	if m.Available <= 0 || m.Count != len(s.Tabs) || at <= 0 || at >= len(s.Tabs) {
+		return false
+	}
+	from := s.IndexOfTab(s.ActiveTab)
+	if from < at {
+		return false
+	}
+	s.SwapTabs(at-1, from)
+	return true
+}
+
 // RemoveTab drops a tab by id.
 func (s *State) RemoveTab(id string) {
 	out := s.Tabs[:0]
@@ -388,6 +526,16 @@ func (t *Tab) SyncActive() {
 	t.ConnErr = p.ConnErr
 	t.Status = aggregatePaneStatus(t.Panes)
 	t.Title = firstPaneLabel(t.Panes, t.Title)
+	// Host-scoped panels bind to the active login shell; drop them when
+	// focus moves onto a PTY-exec pane (docker logs/shell).
+	if p.ExecCmd != "" {
+		t.DockerOpen = false
+		t.SFTPOpen = false
+		t.PerfOpen = false
+		t.TunnelOpen = false
+		t.TransferOpen = false
+		t.PendingTool = PanelNone
+	}
 }
 
 // aggregatePaneStatus rolls pane states up to the tab dot: any live

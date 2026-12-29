@@ -18,6 +18,7 @@ import (
 	"github.com/ilaziness/vela/internal/termio"
 	"github.com/ilaziness/vela/internal/transfer"
 	"github.com/ilaziness/vela/ui/errtext"
+	"github.com/ilaziness/vela/ui/layout"
 )
 
 // SFTPPanelID is the go-gui focus/effective ID of the SFTP panel
@@ -87,6 +88,9 @@ func (c *Controller) OnTransferProgress(p transfer.ProgressData) {
 		c.mu.Lock()
 		c.transfers[p.SessionID] = transferUpsert(c.transfers[p.SessionID], p)
 		c.mu.Unlock()
+		// The panel reads TransferSnapshot during View generation, so a
+		// layout refresh is required for the new percent/rate to show.
+		w.InvalidateLayout()
 		if p.Done {
 			c.refreshAfterTransfer(w, p.SessionID)
 		}
@@ -111,42 +115,215 @@ func (c *Controller) ToggleSFTP(w *gui.Window, tabID string) {
 	c.OpenSFTP(w, tabID)
 }
 
-// SFTPControls reports whether the tab may show the SFTP panel.
-func SFTPControls(tab *Tab) bool {
-	return tab != nil && tab.Kind == TabSession && tab.SessID != "" &&
-		(tab.Protocol == termio.ProtocolSSH || termio.IsFileProtocol(tab.Protocol))
+// SSHHostControls reports whether the active pane is an SSH login
+// shell. PTY-exec panes (docker logs/exec) share ProtocolSSH but must
+// not expose host tools (SFTP, docker, tunnel, perf, transfer).
+func SSHHostControls(tab *Tab) bool {
+	if tab == nil || tab.Kind != TabSession || tab.SessID == "" || tab.Protocol != termio.ProtocolSSH {
+		return false
+	}
+	if len(tab.Panes) == 0 {
+		return true
+	}
+	idx := tab.ActivePane
+	if idx < 0 || idx >= len(tab.Panes) {
+		idx = 0
+	}
+	return tab.Panes[idx].ExecCmd == ""
 }
 
-// OpenSFTP shows the panel for the tab's session. The terminal keeps
-// running underneath; only its focus is released.
+// SFTPControls reports whether the tab may show the file panel: an SSH
+// login shell, or a standalone SFTP/FTP/WebDAV file session.
+func SFTPControls(tab *Tab) bool {
+	return tab != nil && tab.Kind == TabSession && tab.SessID != "" &&
+		(SSHHostControls(tab) || termio.IsFileProtocol(tab.Protocol))
+}
+
+// SFTPSurfaceActive reports whether the shell should keep the SFTP
+// cover/collapse tree mounted: logically open, or still fading out.
+func SFTPSurfaceActive(st *State, tab *Tab) bool {
+	if tab == nil || tab.SessID == "" {
+		return false
+	}
+	if tab.SFTPOpen {
+		return true
+	}
+	if s := st.SFTP[tab.SessID]; s != nil && s.Fade > 0.001 {
+		return true
+	}
+	return false
+}
+
+// SFTPCoversStage reports whether the SFTP panel is stacked over the
+// terminal. When the local pane is collapsed the remote pane sits
+// beside the terminal, so the stage stays interactive. Only a
+// logically-open panel blocks term focus; a close-fade must not.
+func SFTPCoversStage(st *State, tab *Tab) bool {
+	if tab == nil || !tab.SFTPOpen {
+		return false
+	}
+	if s := st.SFTP[tab.SessID]; s != nil && s.LocalCollapsed {
+		return false
+	}
+	return true
+}
+
+func sftpFadeAnimID(sessID string) string {
+	return "sftp-fade-" + sessID
+}
+
+func sftpLocalFadeAnimID(sessID string) string {
+	return "sftp-local-fade-" + sessID
+}
+
+// SFTPLocalFadeAnimID exposes the local pane fade's animation ID so the
+// pane can tell a live fade from a resting pane.
+func SFTPLocalFadeAnimID(sessID string) string { return sftpLocalFadeAnimID(sessID) }
+
+// SFTPFadeAnimID exposes the fade's animation ID so the shell can tell
+// a live fade from a resting surface without duplicating the key.
+func SFTPFadeAnimID(sessID string) string { return sftpFadeAnimID(sessID) }
+
+// SFTPCollapsedPanelWidth is the remote-only panel width. It matches the
+// remote pane of the dual-pane layout exactly, so collapsing the local
+// pane leaves the remote pane the width it already had instead of
+// widening it into the space the local pane and transfer column gave
+// up. overhead is the dual-pane chrome the remote pane does not span
+// (the transfer column and both 1px dividers); the panel adds no padding
+// of its own in either layout, so the pane width is the panel width.
+func SFTPCollapsedPanelWidth(stageWidth, overhead float32) float32 {
+	if stageWidth <= 0 {
+		return 0
+	}
+	w := (stageWidth - overhead) / 2
+	if w < 0 {
+		return 0
+	}
+	return w
+}
+
+// NoteSFTPStageWidth records the stage width the SFTP panel is laid out
+// in. Collapsed mode derives its fixed pane width from it, so the value
+// must come from the laid-out frame rather than from a window query
+// (chrome and docked sidebars shrink the stage below the window width).
+func NoteSFTPStageWidth(w *gui.Window, width float32) {
+	if width <= 0 {
+		return
+	}
+	st := gui.State[State](w)
+	if st.SFTPStageWidth == width {
+		return
+	}
+	st.SFTPStageWidth = width
+}
+
+// OpenSFTP shows the panel for the tab's session. Opening SFTP closes
+// other right tool panels (mutual exclusivity). When a tool panel is
+// already showing, the switch is sequenced like a tool A→B switch: the
+// tool collapses first, then SFTP opens. The terminal keeps running;
+// focus follows placeSFTPFocus. Cover-stage and local-collapsed layouts
+// stay in the shell; only the toggle is unified.
 func (c *Controller) OpenSFTP(w *gui.Window, tabID string) {
 	st := gui.State[State](w)
 	tab := st.TabByID(tabID)
 	if tab == nil || !SFTPControls(tab) {
 		return
 	}
+	// Already mounted (the panel's retry button re-opens it): there is
+	// no slide to sequence, so skip the switch delay.
+	if tab.SFTPOpen {
+		tab.PendingTool = PanelNone
+		w.AnimationRemove(toolSwitchAnimID(tabID))
+		c.openSFTPNow(w, tab)
+		return
+	}
+	// A tool panel owns the slot: let it slide out before the SFTP
+	// surface fades in, so the switch is not an instant swap.
+	if ActiveRightPanel(tab) != PanelNone {
+		closeToolPanels(tab)
+		c.afterToolSlideOut(w, tabID, PanelSFTP, func(win *gui.Window, t *Tab) {
+			c.openSFTPNow(win, t)
+		})
+		return
+	}
+	tab.PendingTool = PanelNone
+	w.AnimationRemove(toolSwitchAnimID(tabID))
+	c.openSFTPNow(w, tab)
+}
+
+// openSFTPNow mounts the panel immediately and fades it in.
+func (c *Controller) openSFTPNow(w *gui.Window, tab *Tab) {
+	st := gui.State[State](w)
 	sessID := tab.SessID
 	s := st.SFTP[sessID]
 	if s == nil {
 		s = newSFTPState(tab.OwnerKey, c.initialLocalDir())
+		// A fresh panel starts transparent: the surface is created on
+		// this open, so it has to fade in instead of popping. A reopened
+		// panel keeps whatever the close fade left and fades from there.
+		s.Fade = 0
 		st.SFTP[sessID] = s
 	}
+	// A fade cut short by a previous close settles here: drop the stale
+	// tween and put the pane back at rest, so the next toggle starts from
+	// a known opacity instead of a frozen mid-fade value.
+	w.AnimationRemove(sftpLocalFadeAnimID(sessID))
+	if s.LocalCollapsing {
+		s.settleLocalCollapse()
+	} else {
+		s.LocalFade = 1
+	}
+	closeToolPanels(tab)
 	tab.SFTPOpen = true
-	if tm := c.TermFor(sessID); tm != nil {
-		tm.SetFocused(false)
-	}
-	// The unfocused terminal drops its focusable ID, so go-gui's
-	// per-frame fixup would move focus to the first tab stop in the
-	// window (the quick-connect refresh button). Claim the panel
-	// instead; it is Focusable and keeps Escape working.
-	if st.ActiveTab == tabID {
-		w.SetFocus(SFTPPanelID)
-	}
+	w.AnimationRemove(sftpFadeAnimID(sessID))
+	c.fadeInSFTP(w, sessID)
+	c.placeSFTPFocus(w, st, sessID)
 	ownerKey := s.OwnerKey
 	go c.initSFTP(w, sessID, ownerKey)
 }
 
+// fadeInSFTP tweens the surface opacity up from its current value so an
+// open is soft rather than a hard mount.
+func (c *Controller) fadeInSFTP(w *gui.Window, sessID string) {
+	s := gui.State[State](w).SFTP[sessID]
+	if s == nil {
+		return
+	}
+	from := s.Fade
+	if from >= 0.999 {
+		return
+	}
+	tweenSFTPOpacity(w, sftpFadeAnimID(sessID), from, 1, setSFTPFade(sessID), nil)
+}
+
+// setSFTPFade is the tween writer of the surface opacity.
+func setSFTPFade(sessID string) func(float32, *gui.Window) {
+	return func(v float32, win *gui.Window) {
+		if ss := gui.State[State](win).SFTP[sessID]; ss != nil {
+			ss.Fade = v
+		}
+	}
+}
+
+// placeSFTPFocus parks the keyboard for the current SFTP layout.
+// Collapsed mode leaves the terminal focused so it stays usable beside
+// the remote pane. Covering mode releases the terminal — an unfocused
+// term drops its focusable ID, and go-gui would otherwise park focus
+// on the first tab stop — and claims the panel so Escape still closes it.
+func (c *Controller) placeSFTPFocus(w *gui.Window, st *State, sessID string) {
+	if s := st.SFTP[sessID]; s != nil && s.LocalCollapsed {
+		c.focusActiveTerm(st)
+		return
+	}
+	if tm := c.TermFor(sessID); tm != nil {
+		tm.SetFocused(false)
+	}
+	w.SetFocus(SFTPPanelID)
+}
+
 // CloseSFTP hides the panel and returns focus to the terminal.
+// The cover/collapse surface stays mounted while Fade tweens to 0 so
+// tool exclusivity is not a hard unmount cut.
 func (c *Controller) CloseSFTP(w *gui.Window, tabID string) {
 	st := gui.State[State](w)
 	tab := st.TabByID(tabID)
@@ -154,9 +331,45 @@ func (c *Controller) CloseSFTP(w *gui.Window, tabID string) {
 		return
 	}
 	tab.SFTPOpen = false
+	tab.PendingTool = PanelNone
+	w.AnimationRemove(toolSwitchAnimID(tabID))
 	if tab.SessID != "" {
+		clearSFTPViewer(st, tab.SessID)
 		c.focusActiveTerm(st)
+		c.startSFTPFadeOut(w, st, tab.SessID)
 	}
+}
+
+func (c *Controller) startSFTPFadeOut(w *gui.Window, st *State, sessID string) {
+	s := st.SFTP[sessID]
+	if s == nil {
+		return
+	}
+	from := s.Fade
+	if from <= 0 {
+		from = 1
+	}
+	s.Fade = from
+	tweenSFTPOpacity(w, sftpFadeAnimID(sessID), from, 0, setSFTPFade(sessID), func(win *gui.Window) {
+		if ss := gui.State[State](win).SFTP[sessID]; ss != nil {
+			ss.Fade = 0
+		}
+	})
+}
+
+// tweenSFTPOpacity runs one panel opacity tween. A running fade with the
+// same ID is replaced, so fades in opposite directions never stack.
+func tweenSFTPOpacity(w *gui.Window, animID string, from, to float32, onValue func(float32, *gui.Window), done func(*gui.Window)) {
+	w.AnimationRemove(animID)
+	w.AnimationAdd(&gui.TweenAnimation{
+		AnimID:   animID,
+		From:     from,
+		To:       to,
+		Duration: layout.FadeDuration,
+		Easing:   layout.FadeEasing,
+		OnValue:  onValue,
+		OnDone:   done,
+	})
 }
 
 // initSFTP connects the SFTP client and loads both panes. Runs on a
@@ -175,6 +388,7 @@ func (c *Controller) initSFTP(w *gui.Window, sessID, ownerKey string) {
 			}
 			s.Status = SFTPError
 			s.Err = errtext.Text(err)
+			w.InvalidateLayout()
 		})
 		return
 	}
@@ -217,7 +431,7 @@ func (c *Controller) initialLocalDir() string {
 	return ""
 }
 
-// lastDialogDir returns the remembered native-dialog directory, if any.
+// lastDialogDir returns the remembered file-dialog directory, if any.
 func (c *Controller) lastDialogDir() string {
 	c.mu.Lock()
 	store := c.store
@@ -280,6 +494,7 @@ func (c *Controller) refreshRemote(w *gui.Window, sessID, dir string) {
 				}
 				s.Err = errtext.Text(err)
 				c.toast(gui.ToastError, "", errtext.Text(err))
+				w.InvalidateLayout()
 				return
 			}
 			sortRemoteEntries(files)
@@ -291,6 +506,7 @@ func (c *Controller) refreshRemote(w *gui.Window, sessID, dir string) {
 				s.Status = SFTPReady
 				s.RemoteReady = true
 			}
+			w.InvalidateLayout()
 		})
 	}()
 }
@@ -302,9 +518,7 @@ func (c *Controller) refreshLocal(w *gui.Window, sessID, dir string) {
 	if s == nil {
 		return
 	}
-	if dir == "" {
-		dir = s.LocalDir
-	}
+	dir = localListDir(s.LocalDir, dir)
 	s.LocalSeq++
 	seq := s.LocalSeq
 	s.LocalNav = dir
@@ -320,6 +534,7 @@ func (c *Controller) refreshLocal(w *gui.Window, sessID, dir string) {
 			s.LocalNav = ""
 			if err != nil {
 				c.toast(gui.ToastError, "", errtext.Text(err))
+				w.InvalidateLayout()
 				return
 			}
 			s.LocalDir = listing.Dir
@@ -336,8 +551,26 @@ func (c *Controller) refreshLocal(w *gui.Window, sessID, dir string) {
 					c.logger.Warn("persist sftp local dir failed", zap.Error(err))
 				}
 			}
+			w.InvalidateLayout()
 		})
 	}()
+}
+
+// localListDir resolves the directory a local refresh will list. An empty
+// pane dir means home, matching localfs.List's own fallback; resolving it
+// here keeps the LocalNav marker non-empty while that listing runs, so
+// the pane still shows its loading overlay.
+func localListDir(paneDir, dir string) string {
+	if dir == "" {
+		dir = paneDir
+	}
+	if dir != "" {
+		return dir
+	}
+	if home, err := os.UserHomeDir(); err == nil {
+		return home
+	}
+	return ""
 }
 
 // navigateRemote moves the remote pane to dir.
@@ -480,6 +713,78 @@ func (c *Controller) SFTPToggleHiddenLocal(w *gui.Window, sessID string) {
 	c.refreshLocal(w, sessID, s.LocalDir)
 }
 
+// SFTPToggleLocalPane collapses or expands the local file pane. When
+// collapsed the shell shows the remote pane beside the terminal; when
+// expanded SFTP stacks over the stage again. Expanding fades the local
+// pane in; collapsing fades it out first and flips the layout once the
+// fade lands, so the pane never blinks away. Focus follows the mode.
+func (c *Controller) SFTPToggleLocalPane(w *gui.Window, sessID string) {
+	st := gui.State[State](w)
+	s := st.SFTP[sessID]
+	if s == nil {
+		return
+	}
+	switch {
+	case s.LocalCollapsing:
+		// A second click mid-fade cancels the collapse and fades back
+		// from the opacity the pane already has, so cancelling does not
+		// blink.
+		c.fadeInSFTPLocalPane(w, sessID, s.LocalFade)
+	case s.LocalCollapsed:
+		s.LocalCollapsed = false
+		c.fadeInSFTPLocalPane(w, sessID, 0)
+		c.placeSFTPFocus(w, st, sessID)
+	default:
+		c.fadeOutSFTPLocalPane(w, sessID)
+	}
+}
+
+// fadeInSFTPLocalPane fades the local pane (and the transfer column) in
+// from the current opacity, so the dual-pane layout does not pop in fully
+// drawn.
+func (c *Controller) fadeInSFTPLocalPane(w *gui.Window, sessID string, from float32) {
+	s := gui.State[State](w).SFTP[sessID]
+	if s == nil {
+		return
+	}
+	s.LocalCollapsing = false
+	s.LocalFade = from
+	tweenSFTPOpacity(w, sftpLocalFadeAnimID(sessID), from, 1, setSFTPLocalFade(sessID), nil)
+}
+
+// fadeOutSFTPLocalPane fades the local pane out and collapses it once
+// the fade lands, mirroring the expand fade instead of a hard unmount.
+func (c *Controller) fadeOutSFTPLocalPane(w *gui.Window, sessID string) {
+	s := gui.State[State](w).SFTP[sessID]
+	if s == nil {
+		return
+	}
+	s.LocalCollapsing = true
+	tweenSFTPOpacity(w, sftpLocalFadeAnimID(sessID), s.LocalFade, 0, setSFTPLocalFade(sessID), func(win *gui.Window) {
+		st := gui.State[State](win)
+		ss := st.SFTP[sessID]
+		if ss == nil {
+			return
+		}
+		ss.settleLocalCollapse()
+		// Focus follows only while the panel still owns it: a close
+		// during the fade already parked it where the user asked.
+		if tab := st.TabBySessID(sessID); tab != nil && tab.SFTPOpen {
+			c.placeSFTPFocus(win, st, sessID)
+		}
+	})
+}
+
+// setSFTPLocalFade is the tween writer of the local pane opacity; one
+// writer keeps both fade directions in step.
+func setSFTPLocalFade(sessID string) func(float32, *gui.Window) {
+	return func(v float32, win *gui.Window) {
+		if ss := gui.State[State](win).SFTP[sessID]; ss != nil {
+			ss.LocalFade = v
+		}
+	}
+}
+
 // refreshAfterTransfer reloads both panes once a transfer ends.
 func (c *Controller) refreshAfterTransfer(w *gui.Window, sessID string) {
 	st := gui.State[State](w)
@@ -511,6 +816,41 @@ func (c *Controller) refreshRemoteAfterEdit(sessID string) {
 		}
 		c.refreshRemote(w, sessID, s.RemoteDir)
 	})
+}
+
+// beginPaneBusy claims one pane's busy overlay for label. When the pane
+// already has an operation in flight it reports false and leaves that
+// operation's label alone, so overlapping operations cannot clear each
+// other's overlay. UI thread only.
+func (c *Controller) beginPaneBusy(w *gui.Window, sessID string, remote bool, label string) bool {
+	s := gui.State[State](w).SFTP[sessID]
+	if s == nil {
+		return false
+	}
+	cur := &s.LocalBusy
+	if remote {
+		cur = &s.RemoteBusy
+	}
+	if *cur != "" {
+		c.toast(gui.ToastInfo, "", i18n.T("sftp.please_wait"))
+		return false
+	}
+	*cur = label
+	return true
+}
+
+// clearPaneBusy releases the pane's busy overlay set by beginPaneBusy.
+// UI thread only.
+func (c *Controller) clearPaneBusy(w *gui.Window, sessID string, remote bool) {
+	s := gui.State[State](w).SFTP[sessID]
+	if s == nil {
+		return
+	}
+	if remote {
+		s.RemoteBusy = ""
+		return
+	}
+	s.LocalBusy = ""
 }
 
 // --- transfers ---
@@ -567,9 +907,14 @@ func (c *Controller) SFTPUploadLocalPaths(w *gui.Window, sessID string, localPat
 	if remoteDir == "" {
 		remoteDir = "/"
 	}
+	if !c.beginPaneBusy(w, sessID, true, i18n.T("sftp.busy_check")) {
+		return
+	}
 	go func() {
 		conflicts, err := mgr.UploadConflicts(sessID, remoteDir, localPaths)
 		w.QueueCommand(func(w *gui.Window) {
+			c.clearPaneBusy(w, sessID, true)
+			w.InvalidateLayout()
 			st := gui.State[State](w)
 			s := st.SFTP[sessID]
 			if s == nil {
@@ -637,7 +982,7 @@ func (c *Controller) SFTPDownloadRemotePathsDialog(w *gui.Window, sessID string,
 	}
 	startDir := c.nativeDialogStartDir(s.LocalDir)
 	paths := append([]string(nil), remotePaths...)
-	w.NativeFolderDialog(gui.NativeFolderDialogCfg{
+	w.InWindowFolderDialog(gui.NativeFolderDialogCfg{
 		Title:    i18n.T("sftp.choose_save_dir"),
 		StartDir: startDir,
 		OnDone: func(res gui.NativeDialogResult, w *gui.Window) {
@@ -664,9 +1009,14 @@ func (c *Controller) downloadRemotePathsTo(w *gui.Window, sessID string, remoteP
 		c.toast(gui.ToastInfo, "", i18n.T("sftp.please_wait"))
 		return
 	}
+	if !c.beginPaneBusy(w, sessID, false, i18n.T("sftp.busy_check")) {
+		return
+	}
 	go func() {
 		conflicts, err := mgr.DownloadConflicts(sessID, localDir, remotePaths)
 		w.QueueCommand(func(w *gui.Window) {
+			c.clearPaneBusy(w, sessID, false)
+			w.InvalidateLayout()
 			st := gui.State[State](w)
 			s := st.SFTP[sessID]
 			if s == nil {
@@ -708,9 +1058,9 @@ func (c *Controller) enqueueDownload(w *gui.Window, sessID string, remotePaths [
 	}()
 }
 
-// --- native pickers ---
+// --- in-window pickers ---
 
-// SFTPUploadFileDialog opens the OS file picker for upload sources.
+// SFTPUploadFileDialog opens the in-window file browser for upload sources.
 func (c *Controller) SFTPUploadFileDialog(w *gui.Window, sessID string) {
 	st := gui.State[State](w)
 	s := st.SFTP[sessID]
@@ -719,7 +1069,7 @@ func (c *Controller) SFTPUploadFileDialog(w *gui.Window, sessID string) {
 		startDir = s.LocalDir
 	}
 	startDir = c.nativeDialogStartDir(startDir)
-	w.NativeOpenDialog(gui.NativeOpenDialogCfg{
+	w.InWindowOpenDialog(gui.NativeOpenDialogCfg{
 		Title:         i18n.T("sftp.upload_file"),
 		StartDir:      startDir,
 		AllowMultiple: true,
@@ -733,7 +1083,7 @@ func (c *Controller) SFTPUploadFileDialog(w *gui.Window, sessID string) {
 	})
 }
 
-// SFTPUploadFolderDialog opens the OS folder picker for upload.
+// SFTPUploadFolderDialog opens the in-window folder browser for upload.
 func (c *Controller) SFTPUploadFolderDialog(w *gui.Window, sessID string) {
 	st := gui.State[State](w)
 	s := st.SFTP[sessID]
@@ -742,7 +1092,7 @@ func (c *Controller) SFTPUploadFolderDialog(w *gui.Window, sessID string) {
 		startDir = s.LocalDir
 	}
 	startDir = c.nativeDialogStartDir(startDir)
-	w.NativeFolderDialog(gui.NativeFolderDialogCfg{
+	w.InWindowFolderDialog(gui.NativeFolderDialogCfg{
 		Title:    i18n.T("sftp.upload_folder"),
 		StartDir: startDir,
 		OnDone: func(res gui.NativeDialogResult, w *gui.Window) {
@@ -773,13 +1123,18 @@ func (c *Controller) SFTPDeleteRemote(w *gui.Window, sessID string, remotePaths 
 		DefaultButton: gui.DialogButtonNo,
 		OnOkYes: func(w *gui.Window) {
 			paths := append([]string(nil), remotePaths...)
+			if !c.beginPaneBusy(w, sessID, true, i18n.T("sftp.busy_delete")) {
+				return
+			}
 			go func() {
 				err := mgr.DeleteFiles(sessID, paths)
 				w.QueueCommand(func(w *gui.Window) {
+					c.clearPaneBusy(w, sessID, true)
 					if err != nil {
 						c.toast(gui.ToastError, "", errtext.Text(err))
 					}
 					c.SFTPRefreshRemote(w, sessID)
+					w.InvalidateLayout()
 				})
 			}()
 		},
@@ -844,6 +1199,7 @@ func (c *Controller) refreshTransfers(w *gui.Window, sessID string) {
 				}
 			}
 			c.mu.Unlock()
+			w.InvalidateLayout()
 		})
 	}()
 }
@@ -887,6 +1243,7 @@ func (c *Controller) SFTPDismissTransfer(w *gui.Window, sessID, id string) {
 	c.mu.Lock()
 	c.transfers[sessID] = transferRemove(c.transfers[sessID], id)
 	c.mu.Unlock()
+	w.InvalidateLayout()
 	go func() {
 		if err := mgr.DismissTransfer(id); err != nil {
 			c.logger.Warn("dismiss transfer failed", zap.String("id", id), zap.Error(err))
@@ -916,6 +1273,7 @@ func (c *Controller) SFTPClearFinished(w *gui.Window, sessID string, onlyFailed 
 	}
 	c.transfers[sessID] = kept
 	c.mu.Unlock()
+	w.InvalidateLayout()
 	go func() {
 		for _, id := range ids {
 			if err := mgr.DismissTransfer(id); err != nil {

@@ -22,6 +22,7 @@ func (b *formTestBus) Connect(d protocol.Draft)         { b.connected = append(b
 func (b *formTestBus) Test(d protocol.Draft)            { b.tested = append(b.tested, d) }
 func (b *formTestBus) SetStatus(string)                 {}
 func (b *formTestBus) Busy() (bool, string)             { return false, "" }
+func (b *formTestBus) NoteActivity()                    {}
 func (b *formTestBus) SaveBookmark(v bookmark.Bookmark) { b.saved = append(b.saved, v) }
 
 func TestFormSavesSelectedConnectionMethod(t *testing.T) {

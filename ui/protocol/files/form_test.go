@@ -24,6 +24,7 @@ func (b *formBus) Test(d protocol.Draft)            { b.tested = append(b.tested
 func (b *formBus) SaveBookmark(d bookmark.Bookmark) { b.saved = append(b.saved, d) }
 func (b *formBus) SetStatus(string)                 {}
 func (b *formBus) Busy() (bool, string)             { return b.busy, "connect" }
+func (b *formBus) NoteActivity()                    {}
 
 func TestFileFormsPreserveDraftAndDisableActions(t *testing.T) {
 	for _, mode := range []termio.Protocol{termio.ProtocolFTP, termio.ProtocolWebDAV} {

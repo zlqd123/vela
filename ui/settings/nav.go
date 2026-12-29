@@ -20,11 +20,19 @@ var navItems = []struct{ id, key string }{
 	{navAbout, "settings.nav.about"},
 }
 
+const navFadeAnimID = "settings-nav-fade"
+
 // Root is the settings shell: left nav + right panel.
 func Root(w *gui.Window, d *Deps) gui.View {
 	st := gui.State[State](w)
 	st.ensureLoaded(d)
 	th := gui.CurrentTheme()
+
+	// The selected item's content fades in instead of cutting in place.
+	// Triggering on the state difference keeps one convention with the
+	// shell and toolbox: the click only writes the selection. It runs
+	// before the panel is built so a panel's own fade can yield to it.
+	layout.FadeOnChange(w, navFadeAnimID, st.ActiveNav, &st.NavKey, &st.NavFade)
 
 	var body gui.View
 	switch st.ActiveNav {
@@ -35,7 +43,7 @@ func Root(w *gui.Window, d *Deps) gui.View {
 	case navSync:
 		body = panelSync(w, d, st)
 	case navAI:
-		body = panelAI(d, st)
+		body = panelAI(w, d, st)
 	case navKeys:
 		body = panelKeys(w, d, st)
 	case navKnownHosts:
@@ -47,22 +55,15 @@ func Root(w *gui.Window, d *Deps) gui.View {
 	default:
 		body = panelGeneral(d, st)
 	}
+	body = layout.Fade(layout.FadeAlpha(w, navFadeAnimID, st.NavFade), gui.FillFill, body)
 
 	navBtns := make([]gui.View, 0, len(navItems))
 	for _, it := range navItems {
 		id, labelKey := it.id, it.key
-		active := st.ActiveNav == id
-		bg := gui.Color{}
-		if active {
-			bg = th.ColorActive
-		}
-		navBtns = append(navBtns, gui.Button(gui.ButtonCfg{
-			ID:      "settings-nav-" + id,
-			Variant: gui.ButtonGhost,
-			Sizing:  gui.FillFit,
-			Color:   bg,
-			Label:   i18n.T(labelKey),
-			HAlign:  gui.Some(gui.HAlignStart),
+		navBtns = append(navBtns, layout.NavButton(layout.NavButtonCfg{
+			ID:     "settings-nav-" + id,
+			Active: st.ActiveNav == id,
+			Label:  i18n.T(labelKey),
 			OnClick: func(ctx gui.EventCtx) {
 				ctx.Consume()
 				s := gui.State[State](ctx.Window)

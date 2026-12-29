@@ -50,13 +50,21 @@ func paneView(w *gui.Window, ctrl *app.Controller, tab *app.Tab, s *app.SFTPStat
 	if s.DragOverTarget && s.DragTargetPane == paneID(remote) {
 		color = th.ColorAccent.WithOpacity(0.25).Over(th.ColorPanel)
 	}
+	list = paneListLayers(remote, list, paneBusyLabel(s, remote))
+	content := []gui.View{nav, head, list}
+	// Dual-pane mode needs an equalizing floor so local/remote stay
+	// lockstep. Collapsed mode sits beside the terminal: a huge floor
+	// would starve the left half, so skip it there.
+	if !s.LocalCollapsed {
+		content = append(content, widthFloor(w))
+	}
 	return gui.Column(layout.Flush(gui.ContainerCfg{
 		ID:         paneID(remote),
 		Sizing:     gui.FillFill,
 		Color:      color,
 		Spacing:    gui.NoSpacing,
 		OnFileDrop: onDrop,
-		Content:    []gui.View{nav, head, list, widthFloor(w)},
+		Content:    content,
 	}))
 }
 
@@ -88,6 +96,10 @@ func paneID(remote bool) string {
 func remoteNavBar(ctrl *app.Controller, sessID string, s *app.SFTPState) gui.View {
 	th := gui.CurrentTheme()
 	atRoot := s.RemoteDir == "/" || s.RemoteDir == ""
+	collapseTip := i18n.T("sftp.collapse_local")
+	if s.LocalCollapsed {
+		collapseTip = i18n.T("sftp.expand_local")
+	}
 	return gui.Row(layout.Flush(gui.ContainerCfg{
 		Sizing:  gui.FillFixed,
 		Height:  sftpSize(navBarHeight, th),
@@ -95,6 +107,10 @@ func remoteNavBar(ctrl *app.Controller, sessID string, s *app.SFTPState) gui.Vie
 		Spacing: gui.SpacingTight,
 		Padding: gui.NewPadding(0, 4, 0, 4),
 		Content: []gui.View{
+			iconBtn("sftp-toggle-local", gui.IconColumns, collapseTip, th, s.LocalCollapsed, func(ctx gui.EventCtx) {
+				ctx.Consume()
+				ctrl.SFTPToggleLocalPane(ctx.Window, sessID)
+			}),
 			iconBtn("sftp-remote-up", gui.IconArrowUp, i18n.T("sftp.go_up"), th, atRoot, func(ctx gui.EventCtx) {
 				ctx.Consume()
 				ctrl.SFTPGoUpRemote(ctx.Window, sessID)

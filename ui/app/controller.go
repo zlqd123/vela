@@ -86,6 +86,9 @@ type Controller struct {
 	// sessID. Owned by perf.go; started/stopped from the tool rail.
 	perf map[string]*perfMon
 
+	// docker holds per-session container-panel state, keyed by sessID.
+	docker map[string]*DockerSnap
+
 	// transfers holds per-session transfer progress, keyed by sessID.
 	transfers map[string][]transfer.ProgressData
 
@@ -131,6 +134,18 @@ type Controller struct {
 	// formTesting disables connect-form actions during Test without
 	// touching State.Busy (which is reserved for document ops).
 	formTesting bool
+
+	// idle owns main-window idle-lock timing and the window-sized overlay.
+	idle *idleLocker
+
+	// agentDockWidth/agentDockSaveTimer debounce the local-state write of
+	// the assistant sidebar width while the user drags the divider.
+	agentDockWidth     int
+	agentDockSaveTimer *time.Timer
+
+	// mcpBusy serializes rail-triggered MCP start/stop clicks; the agent
+	// service holds the actual lifecycle lock shared with settings saves.
+	mcpBusy bool
 }
 
 // reconnectReq is how a session tab reached its session: either a
@@ -166,6 +181,7 @@ func NewController(hub *termio.Hub, registry *protocol.Registry, logger *zap.Log
 		shutdownCh:   make(chan struct{}),
 		dialGen:      make(map[string]uint64),
 		vaultWaiting: make(map[string]string),
+		idle:         newIdleLocker(),
 	}
 }
 
@@ -508,10 +524,24 @@ func (c *Controller) attachSession(w *gui.Window, st *State, sess termio.Session
 				w.SetFocus(ids[0])
 			}
 		},
+		OnInput: func([]byte, term.InputKind) {
+			c.NoteActivity()
+		},
+		OnInteract: func() {
+			c.NoteActivity()
+		},
+		BlockInput: func() bool {
+			return c.IdleLocked()
+		},
 		OnExit: func() {
 			id := sess.ID()
 			w.QueueCommand(func(w *gui.Window) {
 				if w.CloseRequested() {
+					return
+				}
+				// PTY-exec panes (docker logs/exec) keep the Term so the
+				// user can read scrollback; normal shells reconnect.
+				if c.markExecEnded(w, id) {
 					return
 				}
 				c.markDisconnected(w, id)
@@ -541,6 +571,7 @@ func (c *Controller) attachSession(w *gui.Window, st *State, sess termio.Session
 	if label == "" {
 		label = sess.Label()
 	}
+	execCmd := tab.Panes[idx].ExecCmd
 	tab.Panes[idx] = Pane{
 		SessID:     sess.ID(),
 		Status:     TabStatusConnected,
@@ -548,6 +579,7 @@ func (c *Controller) attachSession(w *gui.Window, st *State, sess termio.Session
 		Protocol:   sess.Protocol(),
 		BookmarkID: req.bookmarkID,
 		OwnerKey:   c.sftpOwnerKey(req),
+		ExecCmd:    execCmd,
 	}
 	tab.Kind = TabSession
 	tab.Draft = protocol.Draft{}
@@ -556,7 +588,10 @@ func (c *Controller) attachSession(w *gui.Window, st *State, sess termio.Session
 	tab.SyncActive()
 
 	c.mu.Lock()
-	c.reconnect[paneKey(tabID, idx)] = req
+	// PTY-exec panes are not re-dialable; skip reconnect bookkeeping.
+	if execCmd == "" {
+		c.reconnect[paneKey(tabID, idx)] = req
+	}
 	c.paneLoc[sess.ID()] = paneRef{tabID: tabID, pane: idx}
 	c.mu.Unlock()
 
@@ -613,13 +648,17 @@ func (c *Controller) markDisconnected(w *gui.Window, sessID string) {
 		tab.TransferOpen = false
 		tab.TunnelOpen = false
 		tab.CommandsOpen = false
+		tab.DockerOpen = false
+		tab.PendingTool = PanelNone
 	}
 	delete(st.SFTP, sessID)
+	clearSFTPViewer(st, sessID)
 	// The SSH session is already dead: discard unsaved edits and
 	// close the SFTP client without prompting.
 	c.closeSFTPSession(sessID)
 	c.tearDownSession(sessID)
 	c.DropPerf(sessID)
+	c.DropDocker(sessID)
 	// The reconnect gets a fresh sessID, so this snapshot could never
 	// be read again; retryable rows survive in the transfer queue.
 	c.DropTransfers(sessID)
@@ -729,12 +768,14 @@ func (c *Controller) closeTabNow(w *gui.Window, tabID string) {
 	c.mu.Unlock()
 	for _, sessID := range sessIDs {
 		delete(st.SFTP, sessID)
+		clearSFTPViewer(st, sessID)
 		// Close the SFTP client too: without this the session's file
 		// channel would leak after the tab is gone. Edit uploads were
 		// already resolved by requestCloseSession when needed.
 		c.closeSFTPSession(sessID)
 		c.tearDownSession(sessID)
 		c.DropPerf(sessID)
+		c.DropDocker(sessID)
 		c.DropTransfers(sessID)
 	}
 	c.ensureConnectTab(st)
@@ -769,7 +810,7 @@ func (c *Controller) focusActiveTerm(st *State) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	active := ""
-	if t := st.Active(); t != nil && t.Kind == TabSession && !t.SFTPOpen {
+	if t := st.Active(); t != nil && t.Kind == TabSession && !SFTPCoversStage(st, t) {
 		active = t.SessID
 	}
 	for id, tm := range c.terms {
@@ -792,14 +833,18 @@ func (c *Controller) focusActiveTerm(st *State) {
 }
 
 // HandleWindowEvent routes events to the focused terminal. While the
-// SFTP panel covers the stage the terminal gets nothing: its PTY keeps
-// running, it just does not receive input.
+// dual-pane SFTP panel covers the stage the terminal gets nothing: its
+// PTY keeps running, it just does not receive input. Collapsed SFTP
+// sits beside the terminal, so events still reach it.
 func (c *Controller) HandleWindowEvent(e *gui.Event, st *State) {
 	if w := c.Window(); w != nil {
 		c.ensureWindowFileDrop(w)
 	}
+	if c.IdleLocked() {
+		return
+	}
 	t := st.Active()
-	if t == nil || t.Kind != TabSession || t.SFTPOpen {
+	if t == nil || t.Kind != TabSession || SFTPCoversStage(st, t) {
 		return
 	}
 	tm := c.TermFor(t.SessID)
@@ -825,9 +870,17 @@ func (c *Controller) shutdown() {
 	c.reconnect = make(map[string]reconnectReq)
 	c.paneLoc = make(map[string]paneRef)
 	c.closing = true
+	if c.idle != nil {
+		c.idle.enabled = false
+		c.idle.locked = false
+		c.idle.password = ""
+		c.idle.stopTimersLocked()
+	}
 	c.mu.Unlock()
 	c.cancelSFTPDragForSession("")
 	c.closeSFTPFileClipboard()
+	// Persist a divider drag still inside its debounce window.
+	c.flushAgentDockWidth()
 	// Release prompts blocked on a dialog before their resources go away.
 	if c.shutdownCh != nil {
 		close(c.shutdownCh)
@@ -839,6 +892,7 @@ func (c *Controller) shutdown() {
 		c.tearDownSession(id)
 	}
 	c.DropAllPerf()
+	c.DropAllDocker()
 	if mgr := c.TunnelManager(); mgr != nil {
 		mgr.StopAll()
 	}
@@ -957,7 +1011,7 @@ func (p *zmodemPickerImpl) PickOpenFile(ctx context.Context, _ string) (string, 
 	return p.pick(ctx, i18n.T("zmodem.open_file"), true)
 }
 
-// pick runs a native dialog on the UI thread and waits for the result. The
+// pick runs the in-window file dialog on the UI thread and waits for the result. The
 // caller is a session-scoped transfer goroutine, so blocking here is fine.
 func (p *zmodemPickerImpl) pick(ctx context.Context, title string, openFile bool) (string, error) {
 	w := p.ctrl.Window()
@@ -983,14 +1037,14 @@ func (p *zmodemPickerImpl) pick(ctx context.Context, title string, openFile bool
 		startDir := p.ctrl.lastDialogDir()
 		handle := func(res gui.NativeDialogResult, _ *gui.Window) { onDone(res) }
 		if openFile {
-			w.NativeOpenDialog(gui.NativeOpenDialogCfg{
+			w.InWindowOpenDialog(gui.NativeOpenDialogCfg{
 				Title:    title,
 				StartDir: startDir,
 				OnDone:   handle,
 			})
 			return
 		}
-		w.NativeFolderDialog(gui.NativeFolderDialogCfg{
+		w.InWindowFolderDialog(gui.NativeFolderDialogCfg{
 			Title:    title,
 			StartDir: startDir,
 			OnDone:   handle,
@@ -1007,7 +1061,7 @@ func (p *zmodemPickerImpl) pick(ctx context.Context, title string, openFile bool
 	}
 }
 
-// zmodemDialogAnswer is one native dialog outcome.
+// zmodemDialogAnswer is one file dialog outcome.
 type zmodemDialogAnswer struct {
 	path string
 	err  error

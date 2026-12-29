@@ -263,7 +263,7 @@ func TestFilesOnlyRejectsAllRemoteExec(t *testing.T) {
 	if _, err := manager.CompressRemote("s", "/source", []string{"file.txt"}, ArchZip); err == nil {
 		t.Fatal("compress accepted")
 	}
-	if err := manager.ExtractRemote("s", []string{"/source/archive.zip"}); err == nil {
+	if err := manager.ExtractRemote("s", []string{"/source/archive.zip"}, ""); err == nil {
 		t.Fatal("extract accepted")
 	}
 	if manager.ownerKey("s") != "owner-update" || !manager.isFilesOnly("s") {

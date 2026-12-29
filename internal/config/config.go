@@ -33,16 +33,29 @@ type Config struct {
 }
 
 type GeneralConfig struct {
-	UserDataDir string `toml:"user_data_dir"`
-	Theme       string `toml:"theme"`
-	Language    string `toml:"language"`
-	Frameless   bool   `toml:"frameless"`
+	UserDataDir     string `toml:"user_data_dir"`
+	Theme           string `toml:"theme"`
+	Language        string `toml:"language"`
+	IdleLock        bool   `toml:"idle_lock"`
+	IdleLockMinutes int    `toml:"idle_lock_minutes"`
+	Frameless       bool   `toml:"frameless"`
 	// AutoCheckUpdate is retained as a compatibility mirror for older versions.
 	AutoCheckUpdate        bool   `toml:"auto_check_update"`
 	DisableAutoCheckUpdate bool   `toml:"disable_auto_check_update"`
 	VaultAutoUnlock        bool   `toml:"vault_auto_unlock"` // opt-in, protected by the current Windows account
 	Font                   string `toml:"font"`
 	FontSize               int    `toml:"font_size"`
+}
+
+const (
+	MinIdleLockMinutes     = 1
+	MaxIdleLockMinutes     = 60
+	DefaultIdleLockMinutes = 15
+)
+
+// IdleLockTimeoutOK reports whether minutes is in the allowed range when idle lock is on.
+func IdleLockTimeoutOK(minutes int) bool {
+	return minutes >= MinIdleLockMinutes && minutes <= MaxIdleLockMinutes
 }
 
 type TerminalConfig struct {
@@ -251,11 +264,13 @@ func Load(logger *zap.Logger) (*Store, error) {
 	finalConfig := defaultConfig
 	finalConfig.General.UserDataDir = userDataDir
 
+	aiMigrated := false
 	if data, err := os.ReadFile(userConfigPath); err == nil {
 		if err = toml.Unmarshal(data, finalConfig); err != nil {
 			logger.Error("unmarshal user config failed", zap.Error(err))
 		}
 		finalConfig.SSH.Normalize()
+		aiMigrated = finalConfig.AI.Normalize()
 	} else if os.IsNotExist(err) {
 		if data, err := toml.Marshal(finalConfig); err == nil {
 			_ = os.WriteFile(userConfigPath, data, 0600)
@@ -274,6 +289,11 @@ func Load(logger *zap.Logger) (*Store, error) {
 		appConfigFile:  appConfigPath,
 		localStateFile: filepath.Join(userDataDir, LocalStateFileName),
 		logger:         logger,
+	}
+	if aiMigrated {
+		if err := store.Save(); err != nil {
+			logger.Warn("save migrated ai config failed", zap.Error(err))
+		}
 	}
 	store.LoadLocalState()
 	return store, nil

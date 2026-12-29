@@ -13,6 +13,7 @@ import (
 	"github.com/ilaziness/vela/internal/i18n"
 	"github.com/ilaziness/vela/internal/usererr"
 	"github.com/ilaziness/vela/ui/errtext"
+	"github.com/ilaziness/vela/ui/layout"
 )
 
 // sshDialogStartDir 返回 SSH 配置导入/导出对话框的起始目录：
@@ -300,10 +301,9 @@ func promptAddGroup(w *gui.Window, d *Deps) {
 		Width:      360,
 		CustomView: func(win *gui.Window) gui.View {
 			s := gui.State[State](win)
-			return gui.Column(gui.ContainerCfg{
+			return gui.Column(layout.Flush(gui.ContainerCfg{
 				Sizing:  gui.FillFit,
 				Spacing: gui.SpacingMedium,
-				Padding: gui.PaddingMedium,
 				Content: []gui.View{
 					gui.Input(gui.InputCfg{
 						ID:          "bm-add-group-name",
@@ -342,7 +342,7 @@ func promptAddGroup(w *gui.Window, d *Deps) {
 						}),
 					),
 				},
-			})
+			}))
 		},
 	})
 }
@@ -372,10 +372,9 @@ func promptRenameGroup(w *gui.Window, d *Deps) {
 		Width:      360,
 		CustomView: func(win *gui.Window) gui.View {
 			s := gui.State[State](win)
-			return gui.Column(gui.ContainerCfg{
+			return gui.Column(layout.Flush(gui.ContainerCfg{
 				Sizing:  gui.FillFit,
 				Spacing: gui.SpacingMedium,
-				Padding: gui.PaddingMedium,
 				Content: []gui.View{
 					gui.Input(gui.InputCfg{
 						ID:     "bm-rename-group-name",
@@ -413,7 +412,7 @@ func promptRenameGroup(w *gui.Window, d *Deps) {
 						}),
 					),
 				},
-			})
+			}))
 		},
 	})
 }
@@ -537,9 +536,18 @@ func abortImport(st *State) {
 
 func promptImport(w *gui.Window, d *Deps) {
 	st := gui.State[State](w)
+	if st.Busy {
+		return
+	}
 	st.ImportGroup = bookmark.ImportedGroupName
 	st.ImportBusy = false
 	st.ImportError = ""
+	showImportDialog(w, d)
+}
+
+// showImportDialog opens the import dialog for the current state. It also
+// restores the dialog after the in-window file browser closes or fails.
+func showImportDialog(w *gui.Window, d *Deps) {
 	w.Dialog(gui.DialogCfg{
 		DialogType: gui.DialogCustom,
 		Title:      i18n.T("bookmark.import_dialog_title"),
@@ -606,23 +614,25 @@ func promptImport(w *gui.Window, d *Deps) {
 					},
 				),
 			))
-			return gui.Column(gui.ContainerCfg{
+			return gui.Column(layout.Flush(gui.ContainerCfg{
 				Sizing:  gui.FillFit,
 				Spacing: gui.SpacingMedium,
-				Padding: gui.PaddingMedium,
 				Content: content,
-			})
+			}))
 		},
 	})
 }
 
 func runImport(w *gui.Window, d *Deps, groupName string) {
 	st := gui.State[State](w)
+	if st.Busy {
+		return
+	}
 	st.Busy = true
 	st.ImportBusy = true
 	st.ImportError = ""
 	gen := st.ImportGen
-	w.NativeOpenDialog(gui.NativeOpenDialogCfg{
+	w.InWindowOpenDialog(gui.NativeOpenDialogCfg{
 		Title:    i18n.T("bookmark.import_dialog_title"),
 		StartDir: sshDialogStartDir(d),
 		OnDone: func(res gui.NativeDialogResult, win *gui.Window) {
@@ -631,44 +641,53 @@ func runImport(w *gui.Window, d *Deps, groupName string) {
 				return
 			}
 			if res.Status != gui.DialogOK || len(res.Paths) == 0 {
-				s.Busy = false
-				s.ImportBusy = false
+				abortImport(s)
+				if !win.DialogIsVisible() {
+					showImportDialog(win, d)
+				}
 				return
 			}
 			d.Store.RememberDialogPath(res.Paths[0].Path)
 			path := res.Paths[0].Path
+			showImportDialog(win, d)
 			go func() {
 				result, err := d.Bookmarks.ImportOpenSSH(path, groupName)
 				win.QueueCommand(func(w2 *gui.Window) {
-					s2 := gui.State[State](w2)
-					if s2.ImportGen != gen {
-						// User cancelled the dialog; import may still have
-						// written rows — refresh the tree without toasts.
-						if err == nil {
-							reload(w2, d)
-						}
-						return
-					}
-					s2.Busy = false
-					s2.ImportBusy = false
-					if err != nil {
-						s2.ImportError = i18n.Tf("bookmark.import_failed", errtext.Text(err))
-						return
-					}
-					w2.DialogDismiss()
-					reload(w2, d)
-					if result.Created > 0 {
-						toastOK(w2, i18n.Tf("bookmark.import_success", result.Created))
-					} else {
-						toastInfo(w2, i18n.T("bookmark.import_none"))
-					}
-					if len(result.Warnings) > 0 {
-						showWarnings(w2, result.Warnings)
-					}
+					finishImport(w2, d, gen, result, err)
 				})
 			}()
 		},
 	})
+}
+
+// finishImport applies an async OpenSSH import result to the restored dialog.
+func finishImport(w *gui.Window, d *Deps, gen int, result bookmark.ImportResult, err error) {
+	s := gui.State[State](w)
+	if s.ImportGen != gen {
+		// User cancelled the dialog; import may still have
+		// written rows — refresh the tree without toasts.
+		if err == nil {
+			reload(w, d)
+		}
+		return
+	}
+	s.Busy = false
+	s.ImportBusy = false
+	if err != nil {
+		s.ImportError = i18n.Tf("bookmark.import_failed", errtext.Text(err))
+		showImportDialog(w, d)
+		return
+	}
+	w.DialogDismiss()
+	reload(w, d)
+	if result.Created > 0 {
+		toastOK(w, i18n.Tf("bookmark.import_success", result.Created))
+	} else {
+		toastInfo(w, i18n.T("bookmark.import_none"))
+	}
+	if len(result.Warnings) > 0 {
+		showWarnings(w, result.Warnings)
+	}
 }
 
 func promptExport(w *gui.Window, d *Deps) {
@@ -682,10 +701,9 @@ func promptExport(w *gui.Window, d *Deps) {
 			s := gui.State[State](win)
 			opts := []gui.SelectOption{{Label: i18n.T("bookmark.export_all"), Value: ""}}
 			opts = append(opts, groupSelectOptions(s, false)...)
-			return gui.Column(gui.ContainerCfg{
+			return gui.Column(layout.Flush(gui.ContainerCfg{
 				Sizing:  gui.FillFit,
 				Spacing: gui.SpacingMedium,
-				Padding: gui.PaddingMedium,
 				Content: []gui.View{
 					gui.Select(gui.SelectCfg{
 						ID:       "bm-export-scope",
@@ -721,7 +739,7 @@ func promptExport(w *gui.Window, d *Deps) {
 						}),
 					),
 				},
-			})
+			}))
 		},
 	})
 }
@@ -755,7 +773,7 @@ func runExport(w *gui.Window, d *Deps, groupName string) {
 				b.WriteString(content)
 				content = b.String()
 			}
-			win.NativeSaveDialog(gui.NativeSaveDialogCfg{
+			win.InWindowSaveDialog(gui.NativeSaveDialogCfg{
 				Title:            i18n.T("bookmark.export_dialog_title"),
 				StartDir:         sshDialogStartDir(d),
 				DefaultName:      "config",
@@ -785,12 +803,11 @@ func showWarnings(w *gui.Window, warnings []string) {
 		Width:      520,
 		CustomView: func(*gui.Window) gui.View {
 			th := gui.CurrentTheme()
-			return gui.Column(gui.ContainerCfg{
+			return gui.Column(layout.Flush(gui.ContainerCfg{
 				Sizing:  gui.FillFit,
 				Spacing: gui.SpacingMedium,
-				Padding: gui.PaddingMedium,
 				Content: []gui.View{
-					gui.Column(gui.ContainerCfg{
+					gui.Column(layout.Flush(gui.ContainerCfg{
 						ID:         "bm-warnings-scroll",
 						Sizing:     gui.FillFit,
 						Scrollable: true,
@@ -803,7 +820,7 @@ func showWarnings(w *gui.Window, warnings []string) {
 								Sizing:    gui.FillFit,
 							}),
 						},
-					}),
+					})),
 					actionsRight(
 						gui.Button(gui.ButtonCfg{
 							ID: "bm-warnings-ok", Variant: gui.ButtonPrimary,
@@ -815,7 +832,7 @@ func showWarnings(w *gui.Window, warnings []string) {
 						}),
 					),
 				},
-			})
+			}))
 		},
 	})
 }
@@ -852,4 +869,197 @@ func groupSelectOptions(st *State, includeImported bool) []gui.SelectOption {
 		}}, opts...)
 	}
 	return opts
+}
+
+func promptImportBookmarks(w *gui.Window, d *Deps) {
+	st := gui.State[State](w)
+	if st.Busy {
+		return
+	}
+	st.Busy = true
+	w.InWindowOpenDialog(gui.NativeOpenDialogCfg{
+		Title:    i18n.T("bookmark.import_bookmarks"),
+		StartDir: d.Store.LastDialogDir(),
+		OnDone: func(res gui.NativeDialogResult, win *gui.Window) {
+			s := gui.State[State](win)
+			if res.Status != gui.DialogOK || len(res.Paths) == 0 {
+				s.Busy = false
+				return
+			}
+			path := res.Paths[0].Path
+			d.Store.RememberDialogPath(path)
+			includeSecrets, err := bookmark.PeekJSONIncludeSecrets(path)
+			if err != nil {
+				s.Busy = false
+				toastErrText(win, i18n.Tf("bookmark.import_bookmarks_failed", errtext.Text(err)))
+				return
+			}
+			body := i18n.T("bookmark.import_bookmarks_confirm")
+			if includeSecrets {
+				body = i18n.T("bookmark.import_bookmarks_confirm_secrets")
+			}
+			win.Dialog(gui.DialogCfg{
+				DialogType: gui.DialogConfirm,
+				Title:      i18n.T("bookmark.import_bookmarks"),
+				Body:       body,
+				OnOkYes: func(w2 *gui.Window) {
+					if includeSecrets {
+						withVault(w2, d, i18n.T("password.encrypt_bookmark"), func() {
+							runImportBookmarks(w2, d, path)
+						}, func(w3 *gui.Window) {
+							gui.State[State](w3).Busy = false
+						})
+						return
+					}
+					runImportBookmarks(w2, d, path)
+				},
+				OnCancelNo: func(w2 *gui.Window) {
+					gui.State[State](w2).Busy = false
+				},
+			})
+		},
+	})
+}
+
+func runImportBookmarks(w *gui.Window, d *Deps, path string) {
+	go func() {
+		result, err := d.Bookmarks.ImportJSON(path)
+		w.QueueCommand(func(win *gui.Window) {
+			s := gui.State[State](win)
+			s.Busy = false
+			if err != nil {
+				toastErrText(win, i18n.Tf("bookmark.import_bookmarks_failed", errtext.Text(err)))
+				return
+			}
+			reload(win, d)
+			if result.Created == 0 && result.Updated == 0 {
+				toastInfo(win, i18n.T("bookmark.import_bookmarks_none"))
+			} else {
+				toastOK(win, i18n.Tf("bookmark.import_bookmarks_success", result.Created, result.Updated))
+			}
+			if len(result.Warnings) > 0 {
+				showWarnings(win, result.Warnings)
+			}
+		})
+	}()
+}
+
+func promptExportBookmarks(w *gui.Window, d *Deps) {
+	st := gui.State[State](w)
+	st.ExportGroup = ""
+	st.ExportIncludeSecrets = false
+	w.Dialog(gui.DialogCfg{
+		DialogType: gui.DialogCustom,
+		Title:      i18n.T("bookmark.export_bookmarks_dialog_title"),
+		Width:      420,
+		CustomView: func(win *gui.Window) gui.View {
+			s := gui.State[State](win)
+			opts := []gui.SelectOption{{Label: i18n.T("bookmark.export_all"), Value: ""}}
+			opts = append(opts, groupSelectOptions(s, false)...)
+			return gui.Column(layout.Flush(gui.ContainerCfg{
+				Sizing:  gui.FillFit,
+				Spacing: gui.SpacingMedium,
+				Content: []gui.View{
+					gui.Select(gui.SelectCfg{
+						ID:       "bm-export-bookmarks-scope",
+						Label:    i18n.T("bookmark.export_scope"),
+						Selected: []string{s.ExportGroup},
+						Options:  opts,
+						Sizing:   gui.FillFit,
+						OnSelect: func(vals []string, ctx gui.EventCtx) {
+							ctx.Consume()
+							if len(vals) > 0 {
+								gui.State[State](ctx.Window).ExportGroup = vals[0]
+							}
+						},
+					}),
+					gui.Switch(gui.SwitchCfg{
+						ID:       "bm-export-bookmarks-secrets",
+						Label:    i18n.T("bookmark.export_include_secrets"),
+						Selected: s.ExportIncludeSecrets,
+						OnClick: func(ctx gui.EventCtx) {
+							ctx.Consume()
+							st2 := gui.State[State](ctx.Window)
+							st2.ExportIncludeSecrets = !st2.ExportIncludeSecrets
+						},
+					}),
+					actionsRight(
+						gui.Button(gui.ButtonCfg{
+							ID: "bm-export-bookmarks-cancel", Variant: gui.ButtonSecondary,
+							Label: i18n.T("common.cancel"),
+							OnClick: func(ctx gui.EventCtx) {
+								ctx.Consume()
+								ctx.Window.DialogDismiss()
+							},
+						}),
+						gui.Button(gui.ButtonCfg{
+							ID: "bm-export-bookmarks-ok", Variant: gui.ButtonPrimary,
+							Label: i18n.T("common.export"),
+							OnClick: func(ctx gui.EventCtx) {
+								ctx.Consume()
+								st2 := gui.State[State](ctx.Window)
+								scope := st2.ExportGroup
+								secrets := st2.ExportIncludeSecrets
+								ctx.Window.DialogDismiss()
+								if secrets {
+									gui.State[State](ctx.Window).Busy = true
+									withVault(ctx.Window, d, i18n.T("password.encrypt_decrypt_required"), func() {
+										runExportBookmarks(ctx.Window, d, scope, true)
+									}, func(w2 *gui.Window) {
+										gui.State[State](w2).Busy = false
+									})
+									return
+								}
+								runExportBookmarks(ctx.Window, d, scope, false)
+							},
+						}),
+					),
+				},
+			}))
+		},
+	})
+}
+
+func runExportBookmarks(w *gui.Window, d *Deps, groupName string, includeSecrets bool) {
+	st := gui.State[State](w)
+	st.Busy = true
+	go func() {
+		content, warnings, err := d.Bookmarks.ExportJSON(groupName, includeSecrets)
+		w.QueueCommand(func(win *gui.Window) {
+			s := gui.State[State](win)
+			s.Busy = false
+			if err != nil {
+				toastErrText(win, i18n.Tf("bookmark.export_bookmarks_failed", errtext.Text(err)))
+				return
+			}
+			if len(content) == 0 {
+				toastErrText(win, i18n.T("bookmark.export_bookmarks_empty"))
+				if len(warnings) > 0 {
+					showWarnings(win, warnings)
+				}
+				return
+			}
+			win.InWindowSaveDialog(gui.NativeSaveDialogCfg{
+				Title:            i18n.T("bookmark.export_bookmarks_dialog_title"),
+				StartDir:         d.Store.LastDialogDir(),
+				DefaultName:      "vela-bookmarks.json",
+				ConfirmOverwrite: true,
+				OnDone: func(res gui.NativeDialogResult, w2 *gui.Window) {
+					if res.Status != gui.DialogOK || len(res.Paths) == 0 {
+						return
+					}
+					path := res.Paths[0].Path
+					d.Store.RememberDialogPath(path)
+					if err := os.WriteFile(path, content, 0o600); err != nil {
+						toastErrText(w2, i18n.Tf("bookmark.export_bookmarks_failed", errtext.Text(err)))
+						return
+					}
+					toastOK(w2, i18n.T("bookmark.export_bookmarks_success"))
+					if len(warnings) > 0 {
+						showWarnings(w2, warnings)
+					}
+				},
+			})
+		})
+	}()
 }

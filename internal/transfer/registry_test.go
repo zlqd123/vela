@@ -21,6 +21,26 @@ func TestTrackerStopIdempotent(t *testing.T) {
 	}
 }
 
+func TestTrackerBytesPerSec(t *testing.T) {
+	fresh := &Tracker{transferred: 100}
+	if got := fresh.bytesPerSec(); got != 0 {
+		t.Fatalf("first sample = %v, want 0", got)
+	}
+
+	tr := &Tracker{
+		transferred:     4096,
+		lastSampleBytes: 0,
+		lastSampleTime:  time.Now().Add(-time.Second),
+	}
+	rate := tr.bytesPerSec()
+	if rate < 4000 || rate > 4200 {
+		t.Fatalf("rate = %v, want about 4096 B/s", rate)
+	}
+	if again := tr.bytesPerSec(); again != 0 {
+		t.Fatalf("idle rate = %v, want 0", again)
+	}
+}
+
 func TestNewWithRejectsDuplicateActiveID(t *testing.T) {
 	r := NewRegistry(nil)
 	tr, err := r.NewWith("sess", TypeUpload, "a", "b", 10, NewOpts{ID: "same"})
@@ -49,6 +69,20 @@ func TestTrackerStopRecordsErrorAndWait(t *testing.T) {
 	}
 }
 
+func TestTrackerDropsProgressAfterDone(t *testing.T) {
+	var events []bool
+	r := NewRegistry(func(p ProgressData) { events = append(events, p.Done) })
+	tr := &Tracker{reg: r}
+
+	tr.emitProgress(false, nil)
+	tr.emitProgress(true, nil)
+	tr.emitProgress(false, nil)
+
+	if len(events) != 2 || events[0] || !events[1] {
+		t.Fatalf("events = %v, want [false true]", events)
+	}
+}
+
 // Rate feeds the queue row's "<n>/s" label, so it has to be a throughput
 // in bytes per second, not a percentage of the total.
 func TestTrackerRateIsBytesPerSecond(t *testing.T) {
@@ -65,7 +99,7 @@ func TestTrackerRateIsBytesPerSecond(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer tr.Stop(nil)
-	tr.AddTransferred(2000)
+	tr.update(2000)
 
 	deadline := time.Now().Add(4 * time.Second)
 	for {

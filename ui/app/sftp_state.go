@@ -27,13 +27,13 @@ const (
 	SFTPError
 )
 
-// sftpDialog is the chown form's in-flight state: the remote path it
-// acts on plus the uid/gid text being typed. Other dialogs are native
-// prompts/confirms that capture their arguments in closures.
+// sftpDialog is the open custom dialog's in-flight text. Chown uses
+// path plus uid/gid; extract uses input for the optional destination.
+// Native prompts and confirms capture their arguments in closures.
 type sftpDialog struct {
 	path   string // remote path the chown dialog acts on
-	input  string // uid text
-	input2 string // gid text
+	input  string // chown uid, or extract destination
+	input2 string // chown gid
 }
 
 // SFTPState is the per-session SFTP panel state. It lives in the
@@ -53,6 +53,7 @@ type SFTPState struct {
 	LocalSelected   map[string]bool // keyed by entry Path
 	LocalNav        string          // dir currently being listed (blocks transfers)
 	LocalSeq        int             // bumps on each refresh to drop stale replies
+	LocalBusy       string          // in-flight local pane operation label
 
 	// Remote pane.
 	RemoteDir        string
@@ -61,6 +62,7 @@ type SFTPState struct {
 	RemoteSelected   map[string]bool // keyed by entry Name
 	RemoteNav        string
 	RemoteSeq        int
+	RemoteBusy       string // in-flight remote pane operation label
 	// RemoteReady flips once the first remote listing lands; cwd
 	// follow is suppressed until then.
 	RemoteReady bool
@@ -68,6 +70,26 @@ type SFTPState struct {
 	// Path bar text mirrors RemoteDir/LocalDir; the input edits it.
 	LocalInput  string
 	RemoteInput string
+
+	// LocalCollapsed hides the local pane and transfer column so the
+	// shell can place the remote pane beside the terminal instead of
+	// stacking over it.
+	LocalCollapsed bool
+
+	// LocalFade is the local pane opacity (0..1) while it fades in after
+	// being expanded again, or out before a collapse; at rest it is 1.
+	LocalFade float32
+
+	// LocalCollapsing marks a collapse fade in flight: the pane fades out
+	// first and LocalCollapsed flips once the fade lands, so a second
+	// toggle can cancel it.
+	LocalCollapsing bool
+
+	// Fade is the shell surface opacity (0..1). Close tweens it to 0
+	// while SFTPOpen is already false so A→B exclusivity is not a hard
+	// unmount cut; the shell keeps the cover/collapse tree mounted
+	// while Fade > 0.
+	Fade float32
 
 	// Double-click tracking (go-gui has no click count).
 	LastLocalClick    string
@@ -112,6 +134,14 @@ const (
 	clipCut
 )
 
+// settleLocalCollapse lands a pending collapse: the pane stays hidden and
+// the next expand starts from transparent.
+func (s *SFTPState) settleLocalCollapse() {
+	s.LocalCollapsing = false
+	s.LocalCollapsed = true
+	s.LocalFade = 1
+}
+
 // HasClipboard reports whether the remote clipboard holds paths.
 func (s *SFTPState) HasClipboard() bool {
 	return s.ClipOp != clipNone && len(s.ClipPaths) > 0
@@ -127,6 +157,8 @@ func newSFTPState(ownerKey, localDir string) *SFTPState {
 		LocalSelected:  make(map[string]bool),
 		RemoteSelected: make(map[string]bool),
 		LocalInput:     localDir,
+		Fade:           1,
+		LocalFade:      1,
 	}
 }
 

@@ -8,6 +8,7 @@ import (
 	"github.com/go-gui-org/go-gui/gui"
 	"go.uber.org/zap"
 
+	"github.com/ilaziness/vela/internal/apptemp"
 	"github.com/ilaziness/vela/internal/bookmark"
 	"github.com/ilaziness/vela/internal/buildinfo"
 	"github.com/ilaziness/vela/internal/config"
@@ -41,6 +42,12 @@ type windowStateSaver struct {
 }
 
 const windowStateDebounce = 400 * time.Millisecond
+
+// 主窗口最小尺寸：保证图标轨 + 侧栏 + 主区仍可用，用户无法继续拖小。
+const (
+	mainWindowMinWidth  = 1000
+	mainWindowMinHeight = 640
+)
 
 // schedule saves after the resize burst ends. Both callers run on the
 // UI thread, so the timer field needs no lock.
@@ -78,6 +85,9 @@ func newWindowDeps(rt *app.Runtime, guiApp *gui.App) *windowDeps {
 		Manager: rt.Updater,
 		OnInstalled: func() {
 			rt.Ctrl.Shutdown()
+			if err := apptemp.Cleanup(); err != nil {
+				rt.Logger.Warn("cleanup app temp dir failed", zap.Error(err))
+			}
 			_ = rt.Logger.Sync()
 			os.Exit(0)
 		},
@@ -121,11 +131,12 @@ func newWindowDeps(rt *app.Runtime, guiApp *gui.App) *windowDeps {
 			IconPNG: appIconPNG,
 		},
 		Command: &commandui.Deps{
-			App:      guiApp,
-			Commands: rt.Commands,
-			Hub:      rt.Hub,
-			Store:    rt.Store,
-			IconPNG:  appIconPNG,
+			App:              guiApp,
+			Commands:         rt.Commands,
+			Hub:              rt.Hub,
+			Store:            rt.Store,
+			IconPNG:          appIconPNG,
+			OnLibraryChanged: rt.Ctrl.RefreshCommandsLibrary,
 		},
 		Backup: &backup.Deps{
 			Store:  rt.Store,
@@ -169,11 +180,16 @@ func startUpdateCheck(w *gui.Window, rt *app.Runtime, d *update.Deps) {
 func newMainWindow(rt *app.Runtime, d *windowDeps) *gui.Window {
 	saved := rt.Store.Window()
 	width, height := saved.EffectiveSize()
+	// 旧存档可能小于新的下限，启动时先抬到最小值。
+	width = max(width, mainWindowMinWidth)
+	height = max(height, mainWindowMinHeight)
 	saver := &windowStateSaver{store: rt.Store, logger: rt.Logger}
-	return gui.NewWindow(gui.WindowCfg{
+	win := gui.NewWindow(gui.WindowCfg{
 		Title:       "Vela",
 		Width:       width,
 		Height:      height,
+		MinWidth:    mainWindowMinWidth,
+		MinHeight:   mainWindowMinHeight,
 		IconPNG:     appIconPNG,
 		State:       &app.State{},
 		Decorations: chrome.Decoration(rt.Store.Config.General.Frameless),
@@ -190,10 +206,21 @@ func newMainWindow(rt *app.Runtime, d *windowDeps) *gui.Window {
 				w.Maximize()
 			}
 			frameless := rt.Store.Config.General.Frameless
-			gui.State[app.State](w).Frameless = frameless
+			st := gui.State[app.State](w)
+			st.Frameless = frameless
+			st.AgentMode = rt.Store.AgentMode()
+			st.AgentDockWidth = float32(rt.Store.AgentDockWidth())
+			rt.Ctrl.SyncIdleLock()
 			w.OnEvent = func(e *gui.Event, w *gui.Window) {
 				if e.Type == gui.EventResized {
-					saver.schedule(w)
+					if rt.Ctrl.IdleLocked() {
+						rt.Ctrl.RefreshIdleLockDialog(w)
+					} else {
+						saver.schedule(w)
+					}
+				}
+				if app.IdleActivityEvent(e) {
+					rt.Ctrl.NoteActivity()
 				}
 				st := gui.State[app.State](w)
 				if !buildinfo.IsRelease() && (e.Type == gui.EventChar || e.Type == gui.EventKeyDown) {
@@ -211,6 +238,9 @@ func newMainWindow(rt *app.Runtime, d *windowDeps) *gui.Window {
 					}
 					rt.Logger.Debug("key event routing", fields...)
 				}
+				if rt.Ctrl.HandleViewerEvent(w, e, st) {
+					return
+				}
 				rt.Ctrl.HandleWindowEvent(e, st)
 			}
 
@@ -226,9 +256,18 @@ func newMainWindow(rt *app.Runtime, d *windowDeps) *gui.Window {
 			startUpdateCheck(w, rt, d.Update)
 		},
 		OnCloseRequest: func(w *gui.Window) {
+			if rt.Ctrl.IdleLocked() {
+				return
+			}
 			saver.flush(w)
 			rt.Ctrl.Shutdown()
 			w.Close()
 		},
 	})
+	// go-gui 建窗不给位置（无边框时贴左上角），这里按主屏工作区居中重摆。
+	// 定位请求由后端消息泵落地，因此不保证在窗口显示前生效。
+	if !saved.Maximised {
+		chrome.Center(win)
+	}
+	return win
 }

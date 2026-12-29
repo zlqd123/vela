@@ -3,8 +3,10 @@ package config
 import (
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
+	"github.com/pelletier/go-toml/v2"
 	"go.uber.org/zap"
 )
 
@@ -66,6 +68,56 @@ func TestSaveLoadLocalState(t *testing.T) {
 	}
 	if store2.LastSftpLocalDir() != sub {
 		t.Fatalf("sftp dir got %q", store2.LastSftpLocalDir())
+	}
+}
+
+func TestAgentModeRoundTrip(t *testing.T) {
+	dir := t.TempDir()
+	store := &Store{
+		Config: &Config{General: GeneralConfig{UserDataDir: dir}},
+		logger: zap.NewNop(),
+	}
+	if got := store.AgentMode(); got != "ask" {
+		t.Fatalf("default mode = %q, want ask", got)
+	}
+	if err := store.SetAgentMode("agent"); err != nil {
+		t.Fatal(err)
+	}
+	store2 := &Store{
+		Config: &Config{General: GeneralConfig{UserDataDir: dir}},
+		logger: zap.NewNop(),
+	}
+	store2.LoadLocalState()
+	if got := store2.AgentMode(); got != "agent" {
+		t.Fatalf("saved agent restored as %q", got)
+	}
+	if err := store.SetAgentMode("nope"); err != nil {
+		t.Fatal(err)
+	}
+	store2.LoadLocalState()
+	if got := store2.AgentMode(); got != "ask" {
+		t.Fatalf("unknown mode persisted as %q, want ask", got)
+	}
+	if err := store.SetAgentMode("AGENT"); err != nil {
+		t.Fatal(err)
+	}
+	store2.LoadLocalState()
+	if got := store2.AgentMode(); got != "agent" {
+		t.Fatalf("mode = %q, want agent", got)
+	}
+	if err := store.SaveWindow(WindowGeometry{Width: 1000, Height: 800}); err != nil {
+		t.Fatal(err)
+	}
+	store2.LoadLocalState()
+	if got := store2.AgentMode(); got != "agent" {
+		t.Fatalf("window save dropped mode: %q", got)
+	}
+	if err := store.SetAgentMode("ASK"); err != nil {
+		t.Fatal(err)
+	}
+	store2.LoadLocalState()
+	if got := store2.AgentMode(); got != "ask" {
+		t.Fatalf("ask round-trip = %q", got)
 	}
 }
 
@@ -150,5 +202,108 @@ func TestRememberDialogPath(t *testing.T) {
 	store.RememberDialogPath(picked)
 	if got := store.LastDialogDir(); got != picked {
 		t.Fatalf("dir got %q", got)
+	}
+}
+
+func TestAgentProviderIDPersistence(t *testing.T) {
+	dir := t.TempDir()
+	store := &Store{
+		Config: &Config{General: GeneralConfig{UserDataDir: dir}},
+		logger: zap.NewNop(),
+	}
+	if got := store.AgentProviderID(); got != "" {
+		t.Fatalf("initial AgentProviderID = %q, want empty", got)
+	}
+	if err := store.SetAgentProviderID("prov-2"); err != nil {
+		t.Fatal(err)
+	}
+	reloaded := &Store{
+		Config: &Config{General: GeneralConfig{UserDataDir: dir}},
+		logger: zap.NewNop(),
+	}
+	reloaded.LoadLocalState()
+	if got := reloaded.AgentProviderID(); got != "prov-2" {
+		t.Fatalf("reloaded AgentProviderID = %q, want prov-2", got)
+	}
+}
+
+func TestAgentDockWidthPersistence(t *testing.T) {
+	dir := t.TempDir()
+	store := &Store{
+		Config: &Config{General: GeneralConfig{UserDataDir: dir}},
+		logger: zap.NewNop(),
+	}
+	if got := store.AgentDockWidth(); got != 0 {
+		t.Fatalf("initial AgentDockWidth = %d, want 0", got)
+	}
+	if err := store.SetAgentDockWidth(428); err != nil {
+		t.Fatal(err)
+	}
+	reloaded := &Store{
+		Config: &Config{General: GeneralConfig{UserDataDir: dir}},
+		logger: zap.NewNop(),
+	}
+	reloaded.LoadLocalState()
+	if got := reloaded.AgentDockWidth(); got != 428 {
+		t.Fatalf("reloaded AgentDockWidth = %d, want 428", got)
+	}
+	// A non-positive width is not a real geometry and must not overwrite.
+	if err := store.SetAgentDockWidth(0); err != nil {
+		t.Fatal(err)
+	}
+	reloaded.LoadLocalState()
+	if got := reloaded.AgentDockWidth(); got != 428 {
+		t.Fatalf("zero overwrote AgentDockWidth = %d, want 428", got)
+	}
+}
+
+func TestLegacyAIConfigMigrationRemovesOldFormatKeys(t *testing.T) {
+	dir := t.TempDir()
+	cfgPath := filepath.Join(dir, FileName)
+	legacy := `[ai]
+enabled = true
+provider = "openai"
+model = "gpt-4o"
+api_key_encrypted = "cipher-abc"
+endpoint = "https://api.openai.com/v1"
+temperature = 0.5
+max_tokens = 4096
+`
+	if err := os.WriteFile(cfgPath, []byte(legacy), 0600); err != nil {
+		t.Fatal(err)
+	}
+	cfg := Default()
+	data, err := os.ReadFile(cfgPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := toml.Unmarshal(data, cfg); err != nil {
+		t.Fatal(err)
+	}
+	if !cfg.AI.Normalize() {
+		t.Fatal("expected legacy AI config migration")
+	}
+	store := &Store{
+		Config:         cfg,
+		userConfigFile: cfgPath,
+		logger:         zap.NewNop(),
+	}
+	if err := store.Save(); err != nil {
+		t.Fatal(err)
+	}
+	saved, err := os.ReadFile(cfgPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	text := string(saved)
+	if !strings.Contains(text, "[[ai.providers]]") || !strings.Contains(text, "gpt-4o") || !strings.Contains(text, "cipher-abc") {
+		t.Fatalf("expected migrated [[ai.providers]] with preserved data, got:\n%s", text)
+	}
+	_, afterAI, _ := strings.Cut(text, "\n[ai]\n")
+	aiSection, _, _ := strings.Cut(afterAI, "\n[")
+	for _, oldLine := range []string{"provider =", "model =", "api_key_encrypted =", "endpoint ="} {
+		if strings.Contains(aiSection, oldLine) {
+			t.Fatalf("legacy field %q still present in [ai]:\n%s", oldLine, aiSection)
+		}
 	}
 }

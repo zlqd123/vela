@@ -1,6 +1,7 @@
 package app
 
 import (
+	"os"
 	"testing"
 
 	"github.com/go-gui-org/go-gui/gui"
@@ -8,7 +9,9 @@ import (
 
 	"github.com/ilaziness/vela/internal/localfs"
 	"github.com/ilaziness/vela/internal/sftp"
+	"github.com/ilaziness/vela/internal/termio"
 	"github.com/ilaziness/vela/internal/transfer"
+	"github.com/ilaziness/vela/ui/layout"
 	"github.com/ilaziness/vela/ui/protocol"
 	sshui "github.com/ilaziness/vela/ui/protocol/ssh"
 )
@@ -183,10 +186,176 @@ func TestHandleWindowEventSkipsWhenSFTPOpen(t *testing.T) {
 			ID: "t1", Kind: TabSession, SessID: "s1",
 			Status: TabStatusConnected, SFTPOpen: true,
 		}},
+		SFTP: map[string]*SFTPState{},
 	}
 	c := &Controller{}
-	// Must not panic or touch a terminal while the panel is open.
+	// Must not panic or touch a terminal while dual-pane SFTP covers
+	// the stage.
 	c.HandleWindowEvent(&gui.Event{}, st)
+}
+
+func TestSFTPCoversStage(t *testing.T) {
+	tab := &Tab{ID: "t1", Kind: TabSession, SessID: "s1", SFTPOpen: true}
+	st := &State{SFTP: map[string]*SFTPState{"s1": {}}}
+	if !SFTPCoversStage(st, tab) {
+		t.Fatal("dual-pane SFTP should cover the stage")
+	}
+	st.SFTP["s1"].LocalCollapsed = true
+	if SFTPCoversStage(st, tab) {
+		t.Fatal("collapsed local pane should leave the stage uncovered")
+	}
+	tab.SFTPOpen = false
+	if SFTPCoversStage(st, tab) {
+		t.Fatal("closed SFTP should not cover the stage")
+	}
+}
+
+// TestOpenSFTPFadesInOnFirstOpen guards the first-open fade: a freshly
+// created panel must start transparent and run the tween. The state's
+// constructor default is opaque, which made the first open pop in.
+func TestOpenSFTPFadesInOnFirstOpen(t *testing.T) {
+	st := &State{
+		ActiveTab: "t1",
+		Tabs: []Tab{{
+			ID: "t1", Kind: TabSession, SessID: "s1",
+			Status: TabStatusConnected, Protocol: termio.ProtocolSSH,
+		}},
+		SFTP: map[string]*SFTPState{},
+	}
+	w := newTestWindow(t, st)
+	c := &Controller{logger: zap.NewNop()}
+	c.SetWindow(w)
+
+	c.OpenSFTP(w, "t1")
+
+	s := st.SFTP["s1"]
+	if s == nil {
+		t.Fatal("sftp state not created")
+	}
+	if s.Fade != 0 {
+		t.Fatalf("first open fade=%.2f, want 0 so the surface fades in", s.Fade)
+	}
+	if !w.HasAnimation(SFTPFadeAnimID("s1")) {
+		t.Fatal("first open should start the fade tween")
+	}
+}
+
+func TestSFTPSurfaceActiveDuringFade(t *testing.T) {
+	st := &State{
+		ActiveTab: "t1",
+		Tabs:      []Tab{{ID: "t1", Kind: TabSession, SessID: "s1", SFTPOpen: false}},
+		SFTP:      map[string]*SFTPState{"s1": {Fade: 0.4, LocalCollapsed: false}},
+	}
+	tab := st.TabByID("t1")
+	if !SFTPSurfaceActive(st, tab) {
+		t.Fatal("fade surface should stay mounted while Fade > 0")
+	}
+	if SFTPCoversStage(st, tab) {
+		t.Fatal("close-fade must not block term focus via SFTPCoversStage")
+	}
+	st.SFTP["s1"].Fade = 0
+	if SFTPSurfaceActive(st, tab) {
+		t.Fatal("Fade 0 should unmount the surface")
+	}
+}
+
+func TestSFTPToggleLocalPaneKeepsSession(t *testing.T) {
+	st := &State{
+		ActiveTab: "t1",
+		Tabs: []Tab{{
+			ID: "t1", Kind: TabSession, SessID: "s1", SFTPOpen: true,
+			Status: TabStatusConnected, Protocol: termio.ProtocolSSH,
+		}},
+		SFTP: map[string]*SFTPState{"s1": {RemoteDir: "/srv"}},
+	}
+	w := newTestWindow(t, st)
+	c := &Controller{logger: zap.NewNop()}
+	c.SetWindow(w)
+	// Collapsing fades the local pane out first, then flips the layout.
+	c.SFTPToggleLocalPane(w, "s1")
+	s := st.SFTP["s1"]
+	if !s.LocalCollapsing || s.LocalCollapsed {
+		t.Fatalf("collapse should wait for the fade: collapsing=%v collapsed=%v",
+			s.LocalCollapsing, s.LocalCollapsed)
+	}
+	if !w.HasAnimation(SFTPLocalFadeAnimID("s1")) {
+		t.Fatal("collapsing should start the local pane fade")
+	}
+	w.TestStep(layout.FadeDuration * 2)
+	if s.LocalCollapsing || !s.LocalCollapsed || s.RemoteDir != "/srv" {
+		t.Fatalf("collapse did not land after the fade: %+v", s)
+	}
+	if w.HasAnimation(SFTPLocalFadeAnimID("s1")) {
+		t.Fatal("fade should be gone once the collapse landed")
+	}
+	if s.LocalFade != 1 {
+		t.Fatalf("local fade=%.2f after collapse, want 1", s.LocalFade)
+	}
+	c.OpenSFTP(w, "t1")
+	if !st.SFTP["s1"].LocalCollapsed || !st.Tabs[0].SFTPOpen {
+		t.Fatal("reopen cleared collapsed layout")
+	}
+	// Expanding fades the local pane back in instead of popping it.
+	c.SFTPToggleLocalPane(w, "s1")
+	if st.SFTP["s1"].LocalCollapsed {
+		t.Fatal("second toggle should expand")
+	}
+	if !w.HasAnimation(SFTPLocalFadeAnimID("s1")) {
+		t.Fatal("expanding should start the local pane fade")
+	}
+	if st.SFTP["s1"].LocalFade != 0 {
+		t.Fatalf("local fade=%.2f, want 0 so the pane fades in", st.SFTP["s1"].LocalFade)
+	}
+	w.TestStep(layout.FadeDuration * 2)
+	if st.SFTP["s1"].LocalFade != 1 {
+		t.Fatalf("local fade=%.2f after the expand fade, want 1", st.SFTP["s1"].LocalFade)
+	}
+	// A second click mid collapse-fade cancels it and fades back from the
+	// opacity the pane already has, so cancelling does not blink.
+	c.SFTPToggleLocalPane(w, "s1")
+	if !st.SFTP["s1"].LocalCollapsing {
+		t.Fatal("collapse should be pending after the next toggle")
+	}
+	w.TestStep(layout.FadeDuration / 2)
+	mid := st.SFTP["s1"].LocalFade
+	if mid <= 0 || mid >= 1 {
+		t.Fatalf("mid fade local fade=%.2f, want a partial value", mid)
+	}
+	c.SFTPToggleLocalPane(w, "s1")
+	if got := st.SFTP["s1"].LocalFade; got != mid {
+		t.Fatalf("cancel jumped the opacity %.2f -> %.2f", mid, got)
+	}
+	if st.SFTP["s1"].LocalCollapsing || st.SFTP["s1"].LocalCollapsed {
+		t.Fatal("cancel should keep the local pane expanded")
+	}
+	w.TestStep(layout.FadeDuration * 2)
+	if st.SFTP["s1"].LocalCollapsed || st.SFTP["s1"].LocalFade != 1 {
+		t.Fatalf("cancelled collapse landed: %+v", st.SFTP["s1"])
+	}
+	// Closing the panel mid fade still settles the collapse, and the
+	// landing must not take focus back from wherever the close put it.
+	c.SFTPToggleLocalPane(w, "s1")
+	if !st.SFTP["s1"].LocalCollapsing {
+		t.Fatal("collapse should be pending")
+	}
+	c.CloseSFTP(w, "t1")
+	w.TestStep(layout.FadeDuration * 2)
+	if !st.SFTP["s1"].LocalCollapsed {
+		t.Fatal("close during the fade should still settle the collapse")
+	}
+	if st.Tabs[0].SFTPOpen {
+		t.Fatal("panel should stay closed after the fade")
+	}
+	// A fade cut short by a close must not leave a frozen opacity behind:
+	// the next toggle would otherwise jump from 1 to that value.
+	c.OpenSFTP(w, "t1")
+	c.SFTPToggleLocalPane(w, "s1")
+	w.TestStep(layout.FadeDuration / 2)
+	c.CloseSFTP(w, "t1")
+	c.OpenSFTP(w, "t1")
+	if got := st.SFTP["s1"].LocalFade; got != 1 {
+		t.Fatalf("local fade=%.2f after reopening mid fade, want 1", got)
+	}
 }
 
 func TestOnTerminalCwdGating(t *testing.T) {
@@ -205,5 +374,56 @@ func TestOnTerminalCwdGating(t *testing.T) {
 	c.OnTerminalCwd("s1", "/new")
 	if s := st.SFTP["s1"]; s.RemoteDir != "/old" {
 		t.Fatalf("cwd followed while panel closed: %q", s.RemoteDir)
+	}
+}
+
+// TestLocalListDirMarksHomeListing guards the local pane's loading marker:
+// an empty pane dir still lists home, so the resolved target must not be
+// empty or the pane shows no loading overlay during that listing.
+func TestLocalListDirMarksHomeListing(t *testing.T) {
+	home, err := os.UserHomeDir()
+	if err != nil {
+		t.Skipf("no home dir: %v", err)
+	}
+	if got := localListDir("", ""); got != home {
+		t.Fatalf("localListDir(empty, empty) = %q, want home %q", got, home)
+	}
+	if got := localListDir("/home/u", ""); got != "/home/u" {
+		t.Fatalf("localListDir should keep the pane dir, got %q", got)
+	}
+	if got := localListDir("/home/u", "/tmp"); got != "/tmp" {
+		t.Fatalf("localListDir should honor an explicit dir, got %q", got)
+	}
+}
+
+// TestBeginPaneBusyRejectsOverlap guards the single-flight pane overlay: a
+// second operation on a busy pane is refused, so its completion cannot
+// clear the first operation's label, and panes stay independent.
+func TestBeginPaneBusyRejectsOverlap(t *testing.T) {
+	st := &State{SFTP: map[string]*SFTPState{
+		"s1": {RemoteSelected: map[string]bool{}, LocalSelected: map[string]bool{}},
+	}}
+	w := newTestWindow(t, st)
+	c := &Controller{logger: zap.NewNop()}
+	c.SetWindow(w)
+
+	if !c.beginPaneBusy(w, "s1", true, "delete") {
+		t.Fatal("first claim should succeed")
+	}
+	if c.beginPaneBusy(w, "s1", true, "check") {
+		t.Fatal("second claim on a busy pane should be refused")
+	}
+	if got := st.SFTP["s1"].RemoteBusy; got != "delete" {
+		t.Fatalf("RemoteBusy = %q, want the first operation's label", got)
+	}
+	if !c.beginPaneBusy(w, "s1", false, "download") {
+		t.Fatal("local pane claim should be independent of the remote pane")
+	}
+	c.clearPaneBusy(w, "s1", true)
+	if st.SFTP["s1"].RemoteBusy != "" {
+		t.Fatal("remote pane should be idle after clear")
+	}
+	if st.SFTP["s1"].LocalBusy != "download" {
+		t.Fatal("clearing one pane must not touch the other")
 	}
 }

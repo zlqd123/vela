@@ -26,6 +26,10 @@ type State struct {
 
 	Search string
 
+	// TreeExpanded tracks which group nodes (g:name) are open in the
+	// manager sidebar tree.
+	TreeExpanded map[string]bool
+
 	SelKind string // group | bookmark | ""
 	SelID   string // group name or bookmark id
 
@@ -43,6 +47,14 @@ type State struct {
 	Dirty     bool
 	Lang      string
 
+	// EditorFade is the right pane's opacity while the pane fades in,
+	// and EditorKey is the selection it last showed. TabFade / TabKey do
+	// the same for the category tab body.
+	EditorFade float32
+	EditorKey  string
+	TabFade    float32
+	TabKey     string
+
 	// Frameless is the decoration mode captured at window creation;
 	// BarClicks feeds the title strip's double-click maximize.
 	Frameless bool
@@ -51,13 +63,15 @@ type State struct {
 	loaded bool
 
 	// Dialog drafts for import/export/rename/add-group/color.
-	ImportGroup string
-	ImportBusy  bool
-	ImportError string
-	ImportGen   int    // bumped to ignore late import callbacks after cancel
-	ExportGroup string // "" = all
-	DialogName  string
-	ColorDraft  gui.Color
+	ImportGroup          string
+	ImportBusy           bool
+	ImportError          string
+	ImportGen            int    // bumped to ignore late import callbacks after cancel
+	ExportGroup          string // "" = all
+	ExportIncludeSecrets bool
+
+	DialogName string
+	ColorDraft gui.Color
 
 	// ContextKey is the window's context key for SSH prompter registration.
 	ContextKey string
@@ -70,6 +84,9 @@ func (s *State) ensureLoaded() {
 	s.ActiveTab = tabBasic
 	s.ImportGroup = bookmark.ImportedGroupName
 	s.ExportGroup = ""
+	if s.TreeExpanded == nil {
+		s.TreeExpanded = map[string]bool{}
+	}
 	s.loaded = true
 }
 

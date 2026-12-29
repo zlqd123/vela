@@ -106,7 +106,7 @@ func TestFileBookmarkEditorLayout(t *testing.T) {
 						}
 					}
 					tabs := w.ResolveID("bm-tabs")[0]
-					if _, ok := root.FindByID(gui.ScopeIDN(tabs, "opt", 3)); ok {
+					if _, ok := root.FindByID(gui.ScopeID(tabs, "tab", tabSession)); ok {
 						t.Fatal("file editor offers terminal tab")
 					}
 					clickBookmarkSegment(t, w, "bm-tabs", 2)

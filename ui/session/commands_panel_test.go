@@ -4,11 +4,13 @@ import (
 	"testing"
 
 	"github.com/go-gui-org/go-gui/gui"
+	"github.com/go-gui-org/go-gui/gui/svg"
 
 	"github.com/ilaziness/vela/internal/command"
 	"github.com/ilaziness/vela/internal/i18n"
 	"github.com/ilaziness/vela/internal/termio"
 	"github.com/ilaziness/vela/ui/app"
+	"github.com/ilaziness/vela/ui/layout"
 )
 
 func TestCommandsTreeNodes(t *testing.T) {
@@ -67,12 +69,19 @@ func TestCommandsPanelGeometry(t *testing.T) {
 	}
 	ctrl := &app.Controller{}
 	w := gui.NewTestWindow(t, gui.WindowCfg{Width: 900, Height: 600})
+	w.SetSvgParser(svg.New())
 	root := w.TestRender(func(win *gui.Window) gui.View {
 		return gui.Row(gui.ContainerCfg{
 			Sizing: gui.FillFill,
 			Content: []gui.View{
 				gui.Label("term", gui.CurrentTheme().TextStyleBody),
-				CommandsPanel(ctrl, tab),
+				// Sidebar owns width in production; host Fixed here so
+				// standalone geometry still asserts the design width.
+				gui.Column(layout.Flush(gui.ContainerCfg{
+					Sizing:  gui.FixedFill,
+					Width:   commandsPanelWidth,
+					Content: []gui.View{CommandsPanel(ctrl, tab)},
+				})),
 				TabRail(ctrl, tab),
 			},
 		})
@@ -93,7 +102,7 @@ func TestCommandsPanelGeometry(t *testing.T) {
 	if rail.Shape.Width != toolRailWidth {
 		t.Fatalf("rail width = %v, want %v", rail.Shape.Width, toolRailWidth)
 	}
-	for _, id := range []string{"tool-commands", "tool-sftp", "tool-perf", "tool-tunnel", "tool-transfer"} {
+	for _, id := range []string{"tool-commands", "tool-sftp", "tool-perf", "tool-tunnel", "tool-transfer", "tool-docker"} {
 		if _, ok := findLayoutID(root, id); !ok {
 			t.Fatalf("missing %s on SSH rail", id)
 		}
@@ -113,7 +122,7 @@ func TestTabRailSerialShowsCommandsOnly(t *testing.T) {
 	if _, ok := findLayoutID(root, "tool-commands"); !ok {
 		t.Fatal("serial rail missing tool-commands")
 	}
-	for _, id := range []string{"tool-sftp", "tool-perf", "tool-tunnel", "tool-transfer"} {
+	for _, id := range []string{"tool-sftp", "tool-perf", "tool-tunnel", "tool-transfer", "tool-docker"} {
 		if _, ok := findLayoutID(root, id); ok {
 			t.Fatalf("serial rail unexpectedly has %s", id)
 		}

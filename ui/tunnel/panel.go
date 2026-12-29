@@ -11,7 +11,7 @@ import (
 	"github.com/ilaziness/vela/ui/layout"
 )
 
-const tunnelPanelWidth float32 = 360
+const tunnelPadH float32 = 8
 
 // TunnelPanel is the tunnel management column shown between the
 // terminal/perf area and the tool rail: saved bookmark rules (when the
@@ -26,9 +26,10 @@ func TunnelPanel(ctrl *app.Controller, tab *app.Tab) gui.View {
 		Sizing:  gui.FillFit,
 		VAlign:  gui.VAlignMiddle,
 		Spacing: gui.SpacingTight,
-		Padding: gui.NewPadding(0, 6, 0, 2),
+		Padding: gui.NewPadding(4, tunnelPadH, 4, tunnelPadH),
 		Content: []gui.View{
 			gui.Text(gui.TextCfg{
+				ID:        "tunnel-title-" + tab.ID,
 				Text:      i18n.T("tunnel.manage_title"),
 				TextStyle: th.TextStyleLabel,
 				Sizing:    gui.FillFit,
@@ -42,6 +43,7 @@ func TunnelPanel(ctrl *app.Controller, tab *app.Tab) gui.View {
 				ID:            "tunnel-create-" + tab.ID,
 				Variant:       gui.ButtonGhost,
 				FocusDisabled: true,
+				Padding:       gui.PadVH(2, 4),
 				Content: []gui.View{
 					gui.Text(gui.TextCfg{Text: gui.IconPlus, TextStyle: th.TextStyleIconSmall}),
 				},
@@ -99,15 +101,15 @@ func TunnelPanel(ctrl *app.Controller, tab *app.Tab) gui.View {
 		// so the list scrolled with no bar. Clip still scissors the rows.
 		Clip:    true,
 		Spacing: gui.SpacingTight,
-		// Right gutter keeps rows clear of the overlay scrollbar.
-		Padding: gui.NewPadding(0, 12, 0, 0),
+		Padding: gui.NewPadding(0, tunnelPadH, 0, tunnelPadH),
 		Content: content,
 	}))
 
+	// Width is owned by the parent session-tool Sidebar; Fill avoids
+	// Fixed-360 crowding while the Sidebar is mid-slide.
 	return gui.Column(layout.Flush(gui.ContainerCfg{
 		ID:      "tunnel-panel-" + tab.ID,
-		Sizing:  gui.FixedFill,
-		Width:   tunnelPanelWidth,
+		Sizing:  gui.FillFill,
 		Color:   th.ColorPanel,
 		Spacing: gui.NoSpacing,
 		Content: []gui.View{header, body},
@@ -144,6 +146,7 @@ func ruleRow(ctrl *app.Controller, tab *app.Tab, rule app.TunnelRule, sessID str
 		Sizing:  gui.FillFit,
 		VAlign:  gui.VAlignMiddle,
 		Spacing: gui.SpacingTight,
+		Padding: gui.NewPadding(4, 0, 4, 0),
 		Content: []gui.View{
 			gui.Text(gui.TextCfg{Text: typeIcon(rule.Type), TextStyle: th.TextStyleIconSmall, Sizing: gui.FitFit}),
 			gui.Column(layout.Flush(gui.ContainerCfg{
@@ -188,6 +191,7 @@ func runningRow(ctrl *app.Controller, tab *app.Tab, info tunnel.TunnelInfo) gui.
 		Sizing:  gui.FillFit,
 		VAlign:  gui.VAlignMiddle,
 		Spacing: gui.SpacingTight,
+		Padding: gui.NewPadding(4, 0, 4, 0),
 		Content: []gui.View{
 			gui.Text(gui.TextCfg{Text: typeIcon(info.TunnelType), TextStyle: th.TextStyleIconSmall, Sizing: gui.FitFit}),
 			gui.Column(layout.Flush(gui.ContainerCfg{

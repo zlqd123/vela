@@ -8,6 +8,10 @@ import (
 	"github.com/ilaziness/vela/ui/layout"
 )
 
+// toolsContentFadeAnimID is the single fade animation of the toolbox
+// panel. The panel is replaced in place, so one ID is enough.
+const toolsContentFadeAnimID = "tools-content-fade"
+
 // Root is the toolbox shell: left tool list + right panel.
 func Root(w *gui.Window, d *Deps) gui.View {
 	st := gui.State[State](w)
@@ -23,18 +27,10 @@ func Root(w *gui.Window, d *Deps) gui.View {
 	navBtns := make([]gui.View, 0, len(catalog))
 	for _, tool := range catalog {
 		id := tool.ID
-		active := st.ActiveID == id
-		bg := gui.Color{}
-		if active {
-			bg = th.ColorActive
-		}
 		glyph := iconGlyph(tool.Icon)
-		navBtns = append(navBtns, gui.Button(gui.ButtonCfg{
-			ID:      "tools-nav-" + id,
-			Variant: gui.ButtonGhost,
-			Sizing:  gui.FillFit,
-			Color:   bg,
-			HAlign:  gui.Some(gui.HAlignStart),
+		navBtns = append(navBtns, layout.NavButton(layout.NavButtonCfg{
+			ID:     "tools-nav-" + id,
+			Active: st.ActiveID == id,
 			Content: []gui.View{
 				gui.Row(layout.Flush(gui.ContainerCfg{
 					Sizing:  gui.FillFit,
@@ -101,6 +97,11 @@ func Root(w *gui.Window, d *Deps) gui.View {
 	default:
 		body = panelJSONYAML(d, st)
 	}
+	// The selected tool's panel fades in when the left menu changes the
+	// content, so the region never pops in fully drawn. Detection is the
+	// state difference, so every path that writes ActiveID gets it.
+	layout.FadeOnChange(w, toolsContentFadeAnimID, st.ActiveID, &st.ContentKey, &st.ContentFade)
+	body = layout.Fade(layout.FadeAlpha(w, toolsContentFadeAnimID, st.ContentFade), gui.FillFill, body)
 
 	root := gui.Row(layout.Flush(gui.ContainerCfg{
 		Sizing:  gui.FillFill,

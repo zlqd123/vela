@@ -16,18 +16,17 @@ const (
 )
 
 type ProgressData struct {
-	ID           string `json:"id"`
-	SessionID    string `json:"sessionID"`
-	OwnerKey     string `json:"ownerKey"`
-	TransferType string `json:"transferType"`
-	LocalFile    string `json:"localFile"`
-	RemoteFile   string `json:"remoteFile"`
-	TotalSize    int64  `json:"totalSize"`
-	Transferred  int64  `json:"transferred"`
-	// Rate is the current throughput in bytes per second.
-	Rate  float64 `json:"rate"`
-	Done  bool    `json:"done"`
-	Error string  `json:"error"`
+	ID           string  `json:"id"`
+	SessionID    string  `json:"sessionID"`
+	OwnerKey     string  `json:"ownerKey"`
+	TransferType string  `json:"transferType"`
+	LocalFile    string  `json:"localFile"`
+	RemoteFile   string  `json:"remoteFile"`
+	TotalSize    int64   `json:"totalSize"`
+	Transferred  int64   `json:"transferred"`
+	Rate         float64 `json:"rate"`
+	Done         bool    `json:"done"`
+	Error        string  `json:"error"`
 }
 
 // NewOpts configures optional tracker fields.
@@ -157,28 +156,29 @@ func (r *Registry) remove(id string) {
 }
 
 type Tracker struct {
-	reg          *Registry
-	sessionID    string
-	ownerKey     string
-	id           string
-	transferType string
-	localFile    string
-	remoteFile   string
-	total        int64
-	transferred  int64
-	mutex        sync.Mutex
-	rate         float64   // smoothed bytes per second (guard: mutex)
-	sampledAt    time.Time // last rate sample (guard: mutex)
-	sampledBytes int64     // transferred at the last rate sample (guard: mutex)
-	ticker       *time.Ticker
-	done         chan struct{}
-	stopOnce     sync.Once
-	ctx          context.Context
-	cancelFunc   context.CancelFunc
-	cancelled    bool
-	interrupted  bool
-	overwrite    bool
-	err          error
+	reg             *Registry
+	sessionID       string
+	ownerKey        string
+	id              string
+	transferType    string
+	localFile       string
+	remoteFile      string
+	total           int64
+	transferred     int64
+	mutex           sync.Mutex
+	ticker          *time.Ticker
+	done            chan struct{}
+	stopOnce        sync.Once
+	ctx             context.Context
+	cancelFunc      context.CancelFunc
+	cancelled       bool
+	interrupted     bool
+	overwrite       bool
+	err             error
+	lastSampleBytes int64
+	lastSampleTime  time.Time
+	emitMu          sync.Mutex
+	finished        bool
 }
 
 func (t *Tracker) ID() string           { return t.id }
@@ -221,37 +221,34 @@ func (t *Tracker) markInterrupted() {
 	t.mutex.Unlock()
 }
 
-func (t *Tracker) AddTransferred(n int64) {
-	if n <= 0 {
-		return
-	}
-	t.update(n)
-}
-
 func (t *Tracker) update(n int64) {
 	t.mutex.Lock()
 	t.transferred += n
 	t.mutex.Unlock()
 }
 
-// sampleRate returns the smoothed throughput in bytes per second for the
-// progress tick. The first call only records the starting point.
-func (t *Tracker) sampleRate() float64 {
+// bytesPerSec returns the instantaneous transfer rate since the last sample.
+// Progress percent belongs in Transferred/TotalSize, not Rate.
+func (t *Tracker) bytesPerSec() float64 {
 	t.mutex.Lock()
 	defer t.mutex.Unlock()
 	now := time.Now()
-	if !t.sampledAt.IsZero() {
-		if dt := now.Sub(t.sampledAt).Seconds(); dt > 0 {
-			inst := float64(t.transferred-t.sampledBytes) / dt
-			if t.rate > 0 {
-				t.rate = 0.6*t.rate + 0.4*inst
-			} else {
-				t.rate = inst
-			}
-		}
+	if t.lastSampleTime.IsZero() {
+		t.lastSampleBytes = t.transferred
+		t.lastSampleTime = now
+		return 0
 	}
-	t.sampledAt, t.sampledBytes = now, t.transferred
-	return t.rate
+	elapsed := now.Sub(t.lastSampleTime).Seconds()
+	if elapsed <= 0 {
+		return 0
+	}
+	delta := t.transferred - t.lastSampleBytes
+	t.lastSampleBytes = t.transferred
+	t.lastSampleTime = now
+	if delta <= 0 {
+		return 0
+	}
+	return float64(delta) / elapsed
 }
 
 func (t *Tracker) data(rate float64, done bool, err error) ProgressData {
@@ -276,15 +273,29 @@ func (t *Tracker) data(rate float64, done bool, err error) ProgressData {
 	return p
 }
 
+// emitProgress serializes callbacks so a ticker sample already in flight
+// cannot be delivered after the final done update.
+func (t *Tracker) emitProgress(done bool, err error) {
+	t.emitMu.Lock()
+	defer t.emitMu.Unlock()
+	if t.finished {
+		return
+	}
+	if done {
+		t.finished = true
+	}
+	t.reg.emit(t.data(t.bytesPerSec(), done, err))
+}
+
 func (t *Tracker) startProgress() {
-	t.reg.emit(t.data(t.sampleRate(), false, nil))
+	t.emitProgress(false, nil)
 	t.ticker = time.NewTicker(500 * time.Millisecond)
 	go func() {
 		defer t.ticker.Stop()
 		for {
 			select {
 			case <-t.ticker.C:
-				t.reg.emit(t.data(t.sampleRate(), false, nil))
+				t.emitProgress(false, nil)
 			case <-t.done:
 				return
 			}
@@ -301,7 +312,7 @@ func (t *Tracker) Stop(err error) {
 			t.ticker.Stop()
 		}
 		close(t.done)
-		t.reg.emit(t.data(0, true, err))
+		t.emitProgress(true, err)
 		t.reg.remove(t.id)
 	})
 }

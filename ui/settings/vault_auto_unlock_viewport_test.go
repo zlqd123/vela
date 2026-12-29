@@ -79,7 +79,7 @@ func TestVaultAutoUnlockRealSettingsViewport(t *testing.T) {
 			}
 			t.Logf("font=%d initial save y=%.1f h=%.1f viewport=960x720 PNG=%s", size, save.Shape.Y, save.Shape.Height, before)
 			if save.Shape.Y+save.Shape.Height > 720 {
-				ids := w.ResolveID("settings-general-scroll")
+				ids := w.ResolveID("settings-scroll-general")
 				if len(ids) != 1 {
 					t.Fatalf("scroll viewport not addressable: %v", ids)
 				}

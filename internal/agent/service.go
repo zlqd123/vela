@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"slices"
 	"strings"
 	"sync"
@@ -90,6 +91,10 @@ type ChatRequest struct {
 	NewMessage  string           `json:"new_message"`
 	Attachments []ChatAttachment `json:"attachments,omitempty"`
 	SSHContext  *SSHContext      `json:"ssh_context,omitempty"`
+	// Mode is "ask" or "agent" for this turn. Empty or unknown means ask.
+	Mode string `json:"mode,omitempty"`
+	// ProviderID selects which configured AI provider to use. Empty falls back to default.
+	ProviderID string `json:"provider_id,omitempty"`
 }
 
 type ChatResponse struct {
@@ -105,6 +110,11 @@ type ToolApprovalRequest struct {
 	// (PTY input) instead of the exec channel; echo annotations are skipped.
 	Terminal   bool        `json:"terminal,omitempty"`
 	SSHContext *SSHContext `json:"ssh_context,omitempty"`
+	// Mode is the UI mode at approval time. Live runs ignore it (tools were
+	// fixed at send). Cold resume uses this value; turn mode is not yet
+	// persisted, so UI keeps Agent-only approve gated while Ask is on.
+	// Empty or unknown means ask.
+	Mode string `json:"mode,omitempty"`
 }
 
 type approvalDecision struct {
@@ -143,9 +153,10 @@ type Service struct {
 	keys          *sshkey.Service
 	globalProxyFn func() ssh.GlobalProxy
 
-	engineMu sync.Mutex
-	runsMu   sync.Mutex
-	runs     map[string]*agentRun
+	engineMu        sync.Mutex
+	activeEngineKey string
+	runsMu          sync.Mutex
+	runs            map[string]*agentRun
 	// cancelled records run IDs cancelled via CancelChat before (or while) Chat registers.
 	cancelled map[string]struct{}
 	// coldApprovals accumulates decisions when no live Chat is waiting (reload).
@@ -153,6 +164,13 @@ type Service struct {
 	// mcpSrv is the built-in MCP server runtime (lazy).
 	mcpSrv   *mcpserver.Server
 	mcpSrvMu sync.Mutex
+	// mcpOpMu serializes lifecycle operations so the saved enabled flag and
+	// runtime listener cannot diverge under concurrent settings saves/toggles.
+	mcpOpMu sync.Mutex
+	// mcpListeners are UI refreshers notified after any MCP state change.
+	mcpListenerMu  sync.Mutex
+	mcpListenerSeq uint64
+	mcpListeners   map[uint64]func()
 }
 
 // Deps wires the agent service to app engines. Emit receives every stream
@@ -198,44 +216,68 @@ func (s *Service) GetConfig() (*AIConfig, error) {
 	return &cfg, nil
 }
 
-func (s *Service) engineConfig(cfg *AIConfig) (*ai.Config, error) {
-	out := *cfg
-	if !cfg.Provider.NeedsAPIKey() {
-		out.APIKey = ""
-		return &out, nil
+func (s *Service) selectedProviderID(requested string) string {
+	if id := strings.TrimSpace(requested); id != "" {
+		return id
 	}
-	apiKey := cfg.APIKey
-	if apiKey == "" && cfg.APIKeyEncrypted != "" {
-		decrypted, err := s.decryptAPIKey(cfg.APIKeyEncrypted)
+	if s.store != nil {
+		return s.store.AgentProviderID()
+	}
+	return ""
+}
+
+func engineFingerprint(cfg *AIConfig, p ai.ProviderConfig) string {
+	return fmt.Sprintf("%s|%s|%s|%s|%s|%g|%d|%t|%d",
+		p.ID, p.Provider, p.Model, p.Endpoint, p.APIKeyEncrypted,
+		cfg.Temperature, cfg.MaxTokens, cfg.EchoSSHCommands, cfg.MaxAgentTurns,
+	)
+}
+
+func (s *Service) engineConfig(cfg *AIConfig, providerID string) (*ai.Config, ai.ProviderConfig, string, error) {
+	p, ok := cfg.ResolveProvider(providerID)
+	if !ok {
+		return nil, ai.ProviderConfig{}, "", usererr.Coded("ai.provider_not_configured", "No AI provider configured")
+	}
+	key := engineFingerprint(cfg, p)
+	if !p.Provider.NeedsAPIKey() {
+		p.APIKey = ""
+		return cfg, p, key, nil
+	}
+	apiKey := p.APIKey
+	if apiKey == "" && p.APIKeyEncrypted != "" {
+		decrypted, err := s.decryptAPIKey(p.APIKeyEncrypted)
 		if err != nil {
-			return nil, err
+			return nil, ai.ProviderConfig{}, "", err
 		}
 		apiKey = decrypted
 	}
-	out.APIKey = apiKey
-	return &out, nil
+	p.APIKey = apiKey
+	return cfg, p, key, nil
 }
 
-func (s *Service) engineReady() bool {
+func (s *Service) engineReadyFor(key string) bool {
 	s.engineMu.Lock()
 	defer s.engineMu.Unlock()
-	return s.engine != nil && s.engine.IsEnabled()
+	return s.engine != nil && s.engine.IsEnabled() && s.activeEngineKey == key
 }
 
-func (s *Service) ensureEngine(cfg *AIConfig) error {
+func (s *Service) ensureEngine(cfg *AIConfig, providerID string) error {
 	if cfg == nil || !cfg.Enabled {
 		return ErrAINotEnabled
 	}
-	if s.engineReady() {
+	pid := s.selectedProviderID(providerID)
+	p, ok := cfg.ResolveProvider(pid)
+	if ok && s.engineReadyFor(engineFingerprint(cfg, p)) {
 		return nil
 	}
-	return s.reloadEngine(cfg)
+	return s.reloadEngine(cfg, pid)
 }
 
-func (s *Service) reloadEngine(cfg *AIConfig) error {
+func (s *Service) reloadEngine(cfg *AIConfig, providerID string) error {
 	if cfg == nil || !cfg.Enabled {
 		s.engineMu.Lock()
 		defer s.engineMu.Unlock()
+		s.activeEngineKey = ""
 		if s.engine != nil {
 			// Keep filesystem/web-search/etc. so catalog publish on disable stays accurate.
 			disabled := ai.Config{Enabled: false}
@@ -248,7 +290,7 @@ func (s *Service) reloadEngine(cfg *AIConfig) error {
 		}
 		return nil
 	}
-	engineCfg, err := s.engineConfig(cfg)
+	engineCfg, providerCfg, key, err := s.engineConfig(cfg, s.selectedProviderID(providerID))
 	if err != nil {
 		return err
 	}
@@ -258,9 +300,11 @@ func (s *Service) reloadEngine(cfg *AIConfig) error {
 		s.engine = ai.NewAIEngine(s.logger)
 	}
 	s.engine.SetUserDataDir(s.userDataDir())
-	if err := s.engine.SetConfig(engineCfg); err != nil {
+	if err := s.engine.SetConfigWithProvider(engineCfg, providerCfg); err != nil {
+		s.activeEngineKey = ""
 		return usererr.Wrap(err, "ai.engine_config_failed", "Failed to apply AI engine settings: %s")
 	}
+	s.activeEngineKey = key
 	return nil
 }
 
@@ -271,7 +315,7 @@ func (s *Service) Reload() error {
 	if err != nil {
 		return err
 	}
-	err = s.reloadEngine(cfg)
+	err = s.reloadEngine(cfg, "")
 	s.SyncMCPServer()
 	return err
 }
@@ -281,17 +325,19 @@ func (s *Service) SaveConfig(cfg AIConfig) error {
 }
 
 func (s *Service) saveConfig(cfg AIConfig, reset bool) error {
-	runtimeAPIKey := cfg.APIKey
-
-	// Always re-encrypt when plaintext is present so stale ciphertext cannot leave
-	// a new key persisted in cleartext beside the old encrypted value.
-	if cfg.APIKey != "" {
-		encrypted, err := s.encryptAPIKey(cfg.APIKey)
-		if err != nil {
-			return usererr.Wrap(err, "ai.encrypt_key_failed", "Failed to encrypt API key: %s")
+	cfg.Normalize()
+	runtimeKeys := make(map[string]string, len(cfg.Providers))
+	for i := range cfg.Providers {
+		p := &cfg.Providers[i]
+		if p.APIKey != "" {
+			runtimeKeys[p.ID] = p.APIKey
+			encrypted, err := s.encryptAPIKey(p.APIKey)
+			if err != nil {
+				return usererr.Wrap(err, "ai.encrypt_key_failed", "Failed to encrypt API key: %s")
+			}
+			p.APIKeyEncrypted = encrypted
+			p.APIKey = ""
 		}
-		cfg.APIKeyEncrypted = encrypted
-		cfg.APIKey = ""
 	}
 	if cfg.WebSearch.APIKey != "" {
 		encrypted, err := s.encryptAPIKey(cfg.WebSearch.APIKey)
@@ -308,9 +354,17 @@ func (s *Service) saveConfig(cfg AIConfig, reset bool) error {
 	cfg.MCPServer.AccessKey = ""
 	if !reset {
 		prev, prevErr := s.GetConfig()
-		// Preserve existing ciphertext when the UI leaves the key blank.
-		if cfg.APIKey == "" && cfg.APIKeyEncrypted == "" && prevErr == nil && prev != nil {
-			cfg.APIKeyEncrypted = prev.APIKeyEncrypted
+		if prevErr == nil && prev != nil {
+			prevEncByID := make(map[string]string, len(prev.Providers))
+			for _, pp := range prev.Providers {
+				prevEncByID[pp.ID] = pp.APIKeyEncrypted
+			}
+			for i := range cfg.Providers {
+				p := &cfg.Providers[i]
+				if p.APIKey == "" && p.APIKeyEncrypted == "" {
+					p.APIKeyEncrypted = prevEncByID[p.ID]
+				}
+			}
 		}
 		// Search keys are provider-scoped: never reuse another vendor's ciphertext.
 		if cfg.WebSearch.APIKey == "" && cfg.WebSearch.APIKeyEncrypted == "" &&
@@ -337,22 +391,26 @@ func (s *Service) saveConfig(cfg AIConfig, reset bool) error {
 	if err := s.saveAI(cfg); err != nil {
 		return err
 	}
-	if runtimeAPIKey != "" {
-		cfg.APIKey = runtimeAPIKey
+	for i := range cfg.Providers {
+		if rk, ok := runtimeKeys[cfg.Providers[i].ID]; ok {
+			cfg.Providers[i].APIKey = rk
+		}
 	}
 	// Web search keys stay on the Chat RunDeps path only — not in Genkit engine config.
-	err := s.reloadEngine(&cfg)
+	err := s.reloadEngine(&cfg, "")
 	s.SyncMCPServer()
 	return err
 }
 
 func (s *Service) ResetConfig() error {
 	return s.saveConfig(AIConfig{
-		Enabled: false, Provider: ai.ProviderOllama, Model: "llama3.2",
-		Endpoint: "http://localhost:11434", Temperature: 0, MaxTokens: 2048,
-		EchoSSHCommands: false, MaxAgentTurns: ai.DefaultMaxAgentTurns,
-		Filesystem: ai.FileSystemConfig{AllowedDirs: nil},
-		WebSearch:  ai.WebSearchConfig{},
+		Enabled:         false,
+		Temperature:     0,
+		MaxTokens:       2048,
+		EchoSSHCommands: false,
+		MaxAgentTurns:   ai.DefaultMaxAgentTurns,
+		Filesystem:      ai.FileSystemConfig{AllowedDirs: nil},
+		WebSearch:       ai.WebSearchConfig{},
 	}, true)
 }
 
@@ -611,7 +669,7 @@ func (s *Service) Chat(req *ChatRequest) (*ChatResponse, error) {
 		s.persistAndSealFailedTurn(sessionID, runID, ErrAINotEnabled)
 		return nil, ErrAINotEnabled
 	}
-	if err := s.ensureEngine(cfg); err != nil {
+	if err := s.ensureEngine(cfg, req.ProviderID); err != nil {
 		s.logger.Error("AI engine not ready",
 			zap.String("sessionId", sessionID),
 			zap.String("detail", err.Error()),
@@ -697,9 +755,11 @@ func (s *Service) Chat(req *ChatRequest) (*ChatResponse, error) {
 			EnableWebSearch: enableWebSearch,
 			PlanJSON:        planJSON,
 			UILanguage:      i18n.Language(),
+			Ask:             ai.IsAskMode(req.Mode),
 		}),
 		EnableSSH: enableSSH,
 		LinkID:    linkID,
+		Mode:      ai.NormalizeMode(req.Mode),
 	}
 
 	ctx, cancel := context.WithCancel(context.Background())
@@ -754,6 +814,7 @@ func (s *Service) Chat(req *ChatRequest) (*ChatResponse, error) {
 			TerminalExec:     tool.NewTerminalExecSet(),
 			AllowedDirs:      allowDirs,
 			WebSearch:        webSearch,
+			PlanState:        tool.NewPlanState(planJSON),
 			OnPlanUpsert: func(planJSON string) error {
 				return s.sessionRepo.UpdateSessionPlan(context.Background(), sessionID, planJSON)
 			},
@@ -772,7 +833,7 @@ func (s *Service) Chat(req *ChatRequest) (*ChatResponse, error) {
 			return nil
 		}
 		if ev.Type != ai.EventTextDelta && ev.Type != ai.EventReasoningDelta {
-			s.logger.Info("ai stream",
+			s.logger.Debug("ai stream",
 				zap.String("sessionId", sessionID),
 				zap.String("type", ev.Type),
 				zap.String("tool", ev.ToolName),
@@ -1285,7 +1346,7 @@ func (s *Service) RespondToolApproval(req *ToolApprovalRequest) error {
 			return usererr.Coded("ai.approval_resolved", "This approval was already resolved")
 		}
 	}
-	return s.coldRespondToolApproval(sessionID, approvalID, req.Approved, req.Reason, req.Terminal, req.SSHContext)
+	return s.coldRespondToolApproval(sessionID, approvalID, req.Approved, req.Reason, req.Terminal, req.SSHContext, req.Mode)
 }
 
 // StopGeneration cancels the active agent run for a session.
@@ -1491,7 +1552,7 @@ func (s *Service) waitApprovals(ctx context.Context, run *agentRun, pending []ai
 	return out, nil
 }
 
-func (s *Service) coldRespondToolApproval(sessionID, approvalID string, approved bool, reason string, terminal bool, sshCtx *SSHContext) error {
+func (s *Service) coldRespondToolApproval(sessionID, approvalID string, approved bool, reason string, terminal bool, sshCtx *SSHContext, mode string) error {
 	s.runsMu.Lock()
 	if s.coldApprovals[sessionID] == nil {
 		s.coldApprovals[sessionID] = make(map[string]approvalDecision)
@@ -1542,7 +1603,7 @@ func (s *Service) coldRespondToolApproval(sessionID, approvalID string, approved
 	if len(claimIDs) == 0 {
 		return usererr.Coded("ai.interrupt_rows_missing", "Interrupted turn data is missing; cannot resume")
 	}
-	return s.runColdResume(sessionID, messages, resumeParts, claimIDs, decisions, sshCtx)
+	return s.runColdResume(sessionID, messages, resumeParts, claimIDs, decisions, sshCtx, mode)
 }
 
 // trailingTurnMessageIDs returns sealed model/tool ids after the last user message (interrupted turn).
@@ -1565,7 +1626,7 @@ func trailingTurnMessageIDs(rows []*database.AIMessage) []string {
 	return ids
 }
 
-func (s *Service) runColdResume(sessionID string, messages []ai.ChatMessage, resumeParts []*genkitAI.Part, claimIDs []string, decisions []ai.ApprovalDecision, sshCtx *SSHContext) error {
+func (s *Service) runColdResume(sessionID string, messages []ai.ChatMessage, resumeParts []*genkitAI.Part, claimIDs []string, decisions []ai.ApprovalDecision, sshCtx *SSHContext, mode string) error {
 	cfg, err := s.GetConfig()
 	if err != nil {
 		return err
@@ -1573,7 +1634,7 @@ func (s *Service) runColdResume(sessionID string, messages []ai.ChatMessage, res
 	if !cfg.Enabled {
 		return ErrAINotEnabled
 	}
-	if err := s.ensureEngine(cfg); err != nil {
+	if err := s.ensureEngine(cfg, ""); err != nil {
 		return err
 	}
 	s.engineMu.Lock()
@@ -1665,6 +1726,7 @@ func (s *Service) runColdResume(sessionID string, messages []ai.ChatMessage, res
 			TerminalExec:     terminalExec,
 			AllowedDirs:      snap.AllowDirs,
 			WebSearch:        webSearch,
+			PlanState:        tool.NewPlanState(planJSON),
 			OnPlanUpsert: func(planJSON string) error {
 				return s.sessionRepo.UpdateSessionPlan(context.Background(), sessionID, planJSON)
 			},
@@ -1686,10 +1748,12 @@ func (s *Service) runColdResume(sessionID string, messages []ai.ChatMessage, res
 			EnableWebSearch: enableWebSearch,
 			PlanJSON:        planJSON,
 			UILanguage:      i18n.Language(),
+			Ask:             ai.IsAskMode(mode),
 		}),
 		EnableSSH:   enableSSH,
 		LinkID:      linkID,
 		ResumeParts: resumeParts,
+		Mode:        ai.NormalizeMode(mode),
 	}
 
 	aiResp, runErr := eng.Run(ctx, aiReq, rd, func(ev ai.StreamEvent) error {

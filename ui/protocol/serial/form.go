@@ -45,6 +45,7 @@ func Form(bus protocol.Bus, draft *protocol.Draft, mgr *serial.Manager) gui.View
 				Disabled:    busy,
 				OnSelect: func(v string, ctx gui.EventCtx) {
 					p.Device = v
+					bus.NoteActivity()
 					ctx.Consume()
 				},
 			}),
@@ -63,6 +64,7 @@ func Form(bus protocol.Bus, draft *protocol.Draft, mgr *serial.Manager) gui.View
 					if err == nil && n > 0 {
 						p.BaudRate = n
 					}
+					bus.NoteActivity()
 					ctx.Consume()
 				},
 			}),

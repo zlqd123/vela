@@ -120,6 +120,6 @@ func TestBookmarkManagerValidationCanRetry(t *testing.T) {
 	saveClick(t, w, "bm-save")
 	waitBookmarkSave(t, w, st)
 	if st.Draft.ID == "" || st.Dirty {
-		t.Fatal("corrected draft did not save")
+		t.Fatalf("corrected draft did not save: id=%q dirty=%v busy=%v title=%q editing=%v dialog=%v", st.Draft.ID, st.Dirty, st.Busy, st.Draft.Title, st.Editing, w.DialogIsVisible())
 	}
 }

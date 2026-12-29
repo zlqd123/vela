@@ -10,14 +10,14 @@ import (
 
 const sidePanelWidth float32 = 220
 
-// SidePanel is the quick-connect bookmark tree, flush against the icon rail.
+// SidePanel is the quick-connect bookmark tree. Width is owned by the
+// parent Sidebar (see Root); this fills that animated slot.
 func SidePanel(w *gui.Window, ctrl *app.Controller) gui.View {
 	st := gui.State[app.State](w)
 	th := gui.CurrentTheme()
 	return gui.Column(flush(gui.ContainerCfg{
 		ID:     "side-panel",
-		Sizing: gui.FixedFill,
-		Width:  sidePanelWidth,
+		Sizing: gui.FillFill,
 		Color:  th.ColorPanel,
 		// 左右用窄内边距：搜索框有 160 的最小宽度下限，
 		// 12px 会让这一行挤不下，右侧边距被顶小。
@@ -59,8 +59,21 @@ func SidePanel(w *gui.Window, ctrl *app.Controller) gui.View {
 					}),
 				},
 			})),
-			bookmarks.ConnectTree(st.BookmarkGroups, st.SearchQuery, func(id string) {
-				ctrl.ConnectBookmark(w, id)
+			bookmarks.ConnectTree(bookmarks.ConnectTreeCfg{
+				Groups:     st.BookmarkGroups,
+				Query:      st.SearchQuery,
+				Expanded:   st.ConnectTreeExpanded,
+				SelectedID: st.ConnectTreeSelected,
+				OpenIDs:    ctrl.OpenBookmarkIDs(st),
+				IsDoubleClick: func(nodeID string) bool {
+					return st.ConnectTreeClicks.DoubleClick(nodeID)
+				},
+				OnSelect: func(nodeID string) {
+					st.ConnectTreeSelected = nodeID
+				},
+				OnActivate: func(bookmarkID string) {
+					ctrl.ConnectBookmark(w, bookmarkID)
+				},
 			}),
 		},
 	}))

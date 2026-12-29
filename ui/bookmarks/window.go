@@ -57,6 +57,7 @@ func openWindow(d *Deps, draft *bookmark.Bookmark) {
 		State:       &State{Frameless: frameless},
 		Decorations: chrome.Decoration(frameless),
 		OnInit: func(w *gui.Window) {
+			chrome.Center(w)
 			mu.Lock()
 			bmWin = w
 			opening = false

@@ -9,6 +9,7 @@ import (
 	"github.com/ilaziness/vela/internal/sshkey"
 	"github.com/ilaziness/vela/internal/sync"
 	"github.com/ilaziness/vela/ui/chrome"
+	"github.com/ilaziness/vela/ui/layout"
 )
 
 const (
@@ -31,17 +32,29 @@ const (
 	aiTabMCPServer = "server"
 )
 
+// AIProviderDraft holds one provider row's editable draft and expand state.
+type AIProviderDraft struct {
+	Config   ai.ProviderConfig
+	Expanded bool
+	IsNew    bool
+}
+
 // State is per-settings-window draft + list cache (independent of app.State).
 type State struct {
 	ActiveNav string
 	Busy      bool
 
-	General  config.GeneralConfig
-	Terminal config.TerminalConfig
-	SSH      config.SSHConfig
-	Sync     sync.SyncConfig
-	AI       ai.Config
-	AITab    string
+	General     config.GeneralConfig
+	Terminal    config.TerminalConfig
+	SSH         config.SSHConfig
+	Sync        sync.SyncConfig
+	AI          ai.Config
+	AIProviders []AIProviderDraft
+	AITab       string
+	// AIToolCards holds the accordion state of the tools-tab panels, keyed
+	// by tool group ("filesystem" / "web_search"). A missing entry is a
+	// collapsed panel that was never toggled.
+	AIToolCards map[string]*layout.AccordionCard
 
 	// SyncBackups mirrors the *saved* sync config (d.Store.Config.Sync),
 	// not the draft form above it.
@@ -68,6 +81,15 @@ type State struct {
 
 	UpdateChecking bool
 
+	// NavFade / AITabFade hold the content-area opacity while its switch
+	// fade runs; at rest the area paints opaque (layout.FadeAlpha).
+	// NavKey / AITabKey record what each area last showed, so the fade
+	// restarts on the state difference rather than in click handlers.
+	NavFade   float32
+	NavKey    string
+	AITabFade float32
+	AITabKey  string
+
 	// Frameless is the decoration mode captured at window creation;
 	// BarClicks feeds the title strip's double-click maximize.
 	Frameless bool
@@ -93,6 +115,11 @@ func (s *State) ensureLoaded(d *Deps) {
 	s.AI.APIKey = ""
 	s.AI.WebSearch.APIKey = ""
 	s.AI.MCPServer.AccessKey = ""
+	s.AIProviders = make([]AIProviderDraft, 0, len(cfg.AI.Providers))
+	for _, p := range cfg.AI.Providers {
+		p.APIKey = ""
+		s.AIProviders = append(s.AIProviders, AIProviderDraft{Config: p})
+	}
 	s.MCPKeyCleared = false
 	s.AITab = aiTabGeneral
 	s.KeyGenAlgo = "ed25519"

@@ -8,15 +8,36 @@ import (
 
 	"github.com/ilaziness/vela/internal/bookmark"
 	"github.com/ilaziness/vela/internal/i18n"
-	"github.com/ilaziness/vela/ui/bookmarks/oslogo"
+	"github.com/ilaziness/vela/ui/icons/oslogo"
 	"github.com/ilaziness/vela/ui/layout"
 )
+
+const (
+	editorFadeAnimID    = "bm-editor-fade"
+	editorTabFadeAnimID = "bm-editor-tab-fade"
+)
+
+// editorSelectionKey identifies what the right pane shows; an empty key
+// means the "nothing selected" placeholder. A change restarts the pane
+// fade, so switching to another bookmark/group transitions instead of
+// cutting to the new draft.
+func editorSelectionKey(st *State) string {
+	if !st.Editing {
+		return ""
+	}
+	return st.SelKind + ":" + st.SelID
+}
 
 func editor(w *gui.Window, d *Deps) gui.View {
 	st := gui.State[State](w)
 	th := gui.CurrentTheme()
+	// Another bookmark/group picked: the whole pane fades in rather than
+	// cutting to the new draft. Asking for the same node again is a no-op.
+	selectionKey := editorSelectionKey(st)
+	layout.FadeOnChange(w, editorFadeAnimID, selectionKey, &st.EditorKey, &st.EditorFade)
+	fadeAlpha := layout.FadeAlpha(w, editorFadeAnimID, st.EditorFade)
 	if !st.Editing {
-		return gui.Column(layout.Flush(gui.ContainerCfg{
+		return layout.Fade(fadeAlpha, gui.FillFill, gui.Column(layout.Flush(gui.ContainerCfg{
 			Sizing:  gui.FillFill,
 			HAlign:  gui.HAlignCenter,
 			VAlign:  gui.VAlignMiddle,
@@ -26,19 +47,19 @@ func editor(w *gui.Window, d *Deps) gui.View {
 				gui.Text(gui.TextCfg{Text: i18n.T("bookmark.select_to_edit"), TextStyle: th.TextStyleTitle}),
 				gui.Label(i18n.T("bookmark.select_to_edit_hint"), th.TextStyleSecondary),
 			},
-		}))
+		})))
 	}
 
 	isSerial := st.Draft.Protocol == "serial"
 	isFile := fileProtocol(st.Draft.Protocol)
-	tabOpts := []gui.SegmentOption{
-		{Label: i18n.T("bookmark.tab.basic"), Value: tabBasic},
-		{Label: i18n.T("bookmark.tab.connection"), Value: tabConnection},
+	tabItems := []gui.TabBarItem{
+		{ID: tabBasic, Label: i18n.T("bookmark.tab.basic")},
+		{ID: tabConnection, Label: i18n.T("bookmark.tab.connection")},
 	}
 	if !isSerial {
-		tabOpts = append(tabOpts, gui.SegmentOption{Label: i18n.T("bookmark.tab.auth"), Value: tabAuth})
+		tabItems = append(tabItems, gui.TabBarItem{ID: tabAuth, Label: i18n.T("bookmark.tab.auth")})
 		if !isFile {
-			tabOpts = append(tabOpts, gui.SegmentOption{Label: i18n.T("bookmark.tab.session"), Value: tabSession})
+			tabItems = append(tabItems, gui.TabBarItem{ID: tabSession, Label: i18n.T("bookmark.tab.session")})
 		}
 	}
 	active := st.ActiveTab
@@ -58,6 +79,13 @@ func editor(w *gui.Window, d *Deps) gui.View {
 	default:
 		body = tabBasicBody(st)
 	}
+	// Only the category body fades when the tab changes; the tab bar
+	// stays put so the selection does not flicker while content arrives.
+	// While the whole pane fades (a selection change resets the tab to
+	// basic in the same frame) the body paints opaque: nested fades
+	// multiply and would read darker than the rest of the pane.
+	layout.FadeUnder(w, editorFadeAnimID, editorTabFadeAnimID, active, &st.TabKey, &st.TabFade)
+	body = layout.Fade(layout.FadeAlpha(w, editorTabFadeAnimID, st.TabFade), gui.FillFit, body)
 
 	footer := actionsRight(
 		gui.Button(gui.ButtonCfg{
@@ -78,20 +106,19 @@ func editor(w *gui.Window, d *Deps) gui.View {
 		}),
 	)
 
-	return gui.Column(layout.Flush(gui.ContainerCfg{
+	return layout.Fade(fadeAlpha, gui.FillFill, gui.Column(layout.Flush(gui.ContainerCfg{
 		Sizing:  gui.FillFill,
 		Color:   th.ColorBackground,
 		Padding: gui.NewPadding(16, 20, 16, 20),
 		Spacing: gui.SpacingMedium,
 		Content: []gui.View{
-			gui.SegmentedControl(gui.SegmentedControlCfg{
-				ID:      "bm-tabs",
-				Value:   active,
-				Options: tabOpts,
-				Sizing:  gui.FitFit,
-				OnSelect: func(v string, ctx gui.EventCtx) {
+			gui.TabBar(gui.TabBarCfg{
+				ID:       "bm-tabs",
+				Selected: active,
+				Items:    tabItems,
+				OnSelect: func(id string, ctx gui.EventCtx) {
 					ctx.Consume()
-					gui.State[State](ctx.Window).ActiveTab = v
+					gui.State[State](ctx.Window).ActiveTab = id
 				},
 			}),
 			gui.Column(layout.Flush(gui.ContainerCfg{
@@ -101,7 +128,7 @@ func editor(w *gui.Window, d *Deps) gui.View {
 			})),
 			footer,
 		},
-	}))
+	})))
 }
 
 func tabBasicBody(st *State) gui.View {
@@ -194,6 +221,17 @@ func iconPickerRow(st *State) gui.View {
 	}))
 }
 
+const (
+	iconPickCols     = 6
+	iconPickCellSize = 44
+)
+
+// iconPickGridWidth is the wrap line width for iconPickCols cells.
+func iconPickGridWidth() float32 {
+	return float32(iconPickCols)*iconPickCellSize +
+		float32(iconPickCols-1)*gui.CurrentTheme().SpacingTight
+}
+
 // iconPickerCell renders one selectable icon cell in the picker dialog.
 func iconPickerCell(token, a11y string, view gui.View, selected bool) gui.View {
 	th := gui.CurrentTheme()
@@ -210,8 +248,8 @@ func iconPickerCell(token, a11y string, view gui.View, selected bool) gui.View {
 		Variant:   gui.ButtonGhost,
 		Color:     bg,
 		Sizing:    gui.FixedFixed,
-		Width:     44,
-		Height:    44,
+		Width:     iconPickCellSize,
+		Height:    iconPickCellSize,
 		A11YLabel: a11y,
 		Padding:   gui.PaddingNone,
 		Content:   []gui.View{view},
@@ -229,7 +267,7 @@ func openIconPicker(w *gui.Window) {
 	w.Dialog(gui.DialogCfg{
 		DialogType: gui.DialogCustom,
 		Title:      i18n.T("bookmark.field.icon"),
-		Width:      360,
+		MaxWidth:   gui.SomeF(480),
 		CustomView: func(win *gui.Window) gui.View {
 			th := gui.CurrentTheme()
 			s := gui.State[State](win)
@@ -255,24 +293,32 @@ func openIconPicker(w *gui.Window) {
 				cells = append(cells, iconPickerCell(e.Token, e.Name,
 					iconViewFor(e.Token, 28), current == e.Token))
 			}
+			gridW := iconPickGridWidth()
 			grid := gui.Wrap(layout.Flush(gui.ContainerCfg{
-				Sizing:  gui.FillFit,
-				Spacing: gui.SpacingTight,
-				Content: cells,
+				Sizing:   gui.FitFit,
+				MaxWidth: gridW,
+				Spacing:  gui.SpacingTight,
+				Content:  cells,
 			}))
 			return gui.Column(layout.Flush(gui.ContainerCfg{
-				Sizing:  gui.FillFit,
+				Sizing:  gui.FitFit,
 				Spacing: gui.SpacingMedium,
-				Padding: gui.PaddingMedium,
 				Content: []gui.View{
 					gui.Column(layout.Flush(gui.ContainerCfg{
 						ID:         "bm-iconpick-scroll",
-						Sizing:     gui.FillFit,
+						Sizing:     gui.FitFit,
 						Scrollable: true,
 						MaxHeight:  300,
-						Padding:    gui.PaddingNone,
-						SizeBorder: gui.NoBorder,
 						Content:    []gui.View{grid},
+					})),
+					actionsRight(gui.Button(gui.ButtonCfg{
+						ID:      "bm-iconpick-cancel",
+						Variant: gui.ButtonSecondary,
+						Label:   i18n.T("common.cancel"),
+						OnClick: func(ctx gui.EventCtx) {
+							ctx.Consume()
+							ctx.Window.DialogDismiss()
+						},
 					})),
 				},
 			}))
@@ -409,13 +455,12 @@ func openColorPicker(w *gui.Window) {
 	w.Dialog(gui.DialogCfg{
 		DialogType: gui.DialogCustom,
 		Title:      i18n.T("bookmark.field.color"),
-		Width:      360,
+		MaxWidth:   gui.SomeF(480),
 		CustomView: func(win *gui.Window) gui.View {
 			s := gui.State[State](win)
-			return gui.Column(gui.ContainerCfg{
-				Sizing:  gui.FillFit,
+			return gui.Column(layout.Flush(gui.ContainerCfg{
+				Sizing:  gui.FitFit,
 				Spacing: gui.SpacingMedium,
-				Padding: gui.PaddingMedium,
 				Content: []gui.View{
 					gui.ColorPicker(gui.ColorPickerCfg{
 						ID:    "bm-color-picker",
@@ -447,7 +492,7 @@ func openColorPicker(w *gui.Window) {
 						}),
 					),
 				},
-			})
+			}))
 		},
 	})
 }
@@ -842,7 +887,7 @@ func tabAuthBody(d *Deps, st *State) gui.View {
 		pathBrowseRow("bm-key-file", i18n.T("bookmark.field.key_file"), b.PrivateKey,
 			i18n.T("bookmark.field.key_file_placeholder"), i18n.T("common.select_file"), func(ctx gui.EventCtx) {
 				ctx.Consume()
-				ctx.Window.NativeOpenDialog(gui.NativeOpenDialogCfg{
+				ctx.Window.InWindowOpenDialog(gui.NativeOpenDialogCfg{
 					Title:    i18n.T("bookmark.field.key_file"),
 					StartDir: d.Store.LastDialogDir(),
 					OnDone: func(res gui.NativeDialogResult, win *gui.Window) {
@@ -872,7 +917,7 @@ func tabAuthBody(d *Deps, st *State) gui.View {
 		pathBrowseRow("bm-cert", i18n.T("bookmark.field.cert_file"), b.Certificate,
 			i18n.T("bookmark.field.cert_file_placeholder"), i18n.T("common.select_file"), func(ctx gui.EventCtx) {
 				ctx.Consume()
-				ctx.Window.NativeOpenDialog(gui.NativeOpenDialogCfg{
+				ctx.Window.InWindowOpenDialog(gui.NativeOpenDialogCfg{
 					Title:    i18n.T("bookmark.select_cert"),
 					StartDir: d.Store.LastDialogDir(),
 					OnDone: func(res gui.NativeDialogResult, win *gui.Window) {

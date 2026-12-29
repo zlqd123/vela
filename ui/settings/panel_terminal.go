@@ -80,7 +80,7 @@ func panelTerminal(d *Deps, st *State) gui.View {
 				if start == "" {
 					start = d.Store.LastDialogDir()
 				}
-				ctx.Window.NativeFolderDialog(gui.NativeFolderDialogCfg{
+				ctx.Window.InWindowFolderDialog(gui.NativeFolderDialogCfg{
 					Title:    i18n.T("settings.terminal.record_dir"),
 					StartDir: start,
 					OnDone: func(res gui.NativeDialogResult, win *gui.Window) {
@@ -106,7 +106,7 @@ func panelTerminal(d *Deps, st *State) gui.View {
 		saveTerminal(ctx.Window, d)
 	}))
 
-	return panelColumn(i18n.T("settings.terminal.title"), body)
+	return panelScrollColumn(navTerminal, i18n.T("settings.terminal.title"), body)
 }
 
 // cursorStyleOptions lists the go-term cursor shapes; Values are the

@@ -135,7 +135,7 @@ func remoteRow(w *gui.Window, ctrl *app.Controller, tab *app.Tab, s *app.SFTPSta
 		e.IsDir,
 		e.Name,
 		e.Mode,
-		formatSize(e.Size),
+		formatEntrySize(e.IsDir, e.Size),
 		formatModTime(e.ModTime),
 		filePress(s, sessID, e.Name, true,
 			dragOut{start: func(w *gui.Window, paths []string) bool {
@@ -174,7 +174,7 @@ func localRow(w *gui.Window, ctrl *app.Controller, tab *app.Tab, s *app.SFTPStat
 		e.IsDir,
 		e.Name,
 		"",
-		formatSize(e.Size),
+		formatEntrySize(e.IsDir, e.Size),
 		formatModTime(e.ModTime),
 		filePress(s, tab.SessID, e.Path, false,
 			dragOut{start: func(w *gui.Window, paths []string) bool {

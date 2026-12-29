@@ -4,9 +4,12 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 
 	"github.com/pelletier/go-toml/v2"
 	"go.uber.org/zap"
+
+	"github.com/ilaziness/vela/internal/ai"
 )
 
 const LocalStateFileName = "local-state.toml"
@@ -23,6 +26,17 @@ type LocalState struct {
 	Window           WindowGeometry `toml:"window"`
 	LastDialogDir    string         `toml:"last_dialog_dir,omitempty"`
 	LastSftpLocalDir string         `toml:"last_sftp_local_dir,omitempty"`
+	// AI holds app-wide assistant UI preferences. The TOML key is ai.agent_mode.
+	AI AILocal `toml:"ai,omitempty"`
+}
+
+// AILocal is the assistant section of local-state.toml.
+type AILocal struct {
+	AgentMode          string `toml:"agent_mode,omitempty"`
+	SelectedProviderID string `toml:"selected_provider_id,omitempty"`
+	// AgentDockWidth is the assistant sidebar width in whole pixels as
+	// last dragged by the user. Zero means never resized.
+	AgentDockWidth int `toml:"agent_dock_width,omitempty"`
 }
 
 // WindowGeometry is main-window size/maximised flag.
@@ -162,6 +176,70 @@ func (s *Store) RememberDialogPath(selected string) {
 	if err := s.SetLastDialogDir(dir); err != nil {
 		s.logger.Warn("persist dialog dir failed", zap.Error(err))
 	}
+}
+
+// AgentMode returns the shared Ask/Agent preference. Empty or unknown
+// values are ask (no preference defaults to Ask).
+func (s *Store) AgentMode() string {
+	s.localMu.Lock()
+	mode := s.local.AI.AgentMode
+	s.localMu.Unlock()
+	return ai.NormalizeMode(mode)
+}
+
+// SetAgentMode persists the shared Ask/Agent preference. Ask is the
+// default, so writing ask over an empty value is a no-op.
+func (s *Store) SetAgentMode(mode string) error {
+	mode = ai.NormalizeMode(mode)
+	s.localMu.Lock()
+	defer s.localMu.Unlock()
+	if ai.NormalizeMode(s.local.AI.AgentMode) == mode {
+		return nil
+	}
+	s.local.AI.AgentMode = mode
+	return s.writeLocalStateLocked()
+}
+
+// AgentProviderID returns the last selected AI provider ID from local-state.toml.
+func (s *Store) AgentProviderID() string {
+	s.localMu.Lock()
+	id := s.local.AI.SelectedProviderID
+	s.localMu.Unlock()
+	return strings.TrimSpace(id)
+}
+
+// SetAgentProviderID persists the last selected AI provider ID to local-state.toml.
+func (s *Store) SetAgentProviderID(id string) error {
+	id = strings.TrimSpace(id)
+	s.localMu.Lock()
+	defer s.localMu.Unlock()
+	if strings.TrimSpace(s.local.AI.SelectedProviderID) == id {
+		return nil
+	}
+	s.local.AI.SelectedProviderID = id
+	return s.writeLocalStateLocked()
+}
+
+// AgentDockWidth returns the remembered assistant sidebar width in pixels.
+// Zero means the user never resized it.
+func (s *Store) AgentDockWidth() int {
+	s.localMu.Lock()
+	defer s.localMu.Unlock()
+	return s.local.AI.AgentDockWidth
+}
+
+// SetAgentDockWidth persists the assistant sidebar width in pixels.
+func (s *Store) SetAgentDockWidth(width int) error {
+	if width <= 0 {
+		return nil
+	}
+	s.localMu.Lock()
+	defer s.localMu.Unlock()
+	if s.local.AI.AgentDockWidth == width {
+		return nil
+	}
+	s.local.AI.AgentDockWidth = width
+	return s.writeLocalStateLocked()
 }
 
 // SetLastSftpLocalDir persists the local SFTP browse directory when it exists.
